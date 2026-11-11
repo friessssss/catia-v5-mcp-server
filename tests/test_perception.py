@@ -1505,12 +1505,45 @@ def test_guide_lists_topics_and_reads_one():
 def test_guide_carries_the_two_live_verified_drawing_text_rules():
     body = guide.get_topic("drawing_text")["body"]
     flat = " ".join(body.split())
-    assert "Assigning `DrawingText.Text` wipes every substring property" in flat
-    assert "frames, colours, fonts" in flat and "snapshot" in flat and "replay" in flat
+    assert "wipes every substring property" in flat
     assert "positions are 1-based: the first character is 1, not 0" in flat
-    assert "`start=0, length=0` addresses the whole text" in flat
     description = GuideTools().get_tool_definitions()[0]["description"]
     assert "1-based" in description and "wipes" in description
+
+
+def test_guide_drawing_text_records_what_the_first_live_run_confirmed():
+    # R428 SP6, 2026-11-10 (scripts/probe_drawing_text.py + the smoke run).
+    topic = guide.get_topic("drawing_text")
+    flat = " ".join(topic["body"].split())
+    assert "confirmed live on R428 SP6 (2026-11-10)" in flat
+    assert "relayed" not in flat and "by a field user" not in flat
+    # Whole-text properties survive the assignment; only substring ones go.
+    assert "whole-text properties survive" in flat and "FrameType" in flat
+    # start 0 is the whole text whatever the count; past-the-end reads mirror.
+    assert "start=0 addresses the whole text whatever the length" in flat
+    assert "mirrors the last character" in flat
+    # catParagraph is not a flag: it inserts a line break.
+    assert "catParagraph" in flat and "inserts a line break" in flat
+    # New texts are 'Text N' with a space on R428: never assume 'Text.1'.
+    assert "'Text 1'" in flat and "data.name" in flat
+    # Font size on a substring is in thousandths of a millimetre.
+    assert "3500" in flat and "3.5 mm" in flat
+    # The enum values are public API constants, listed so a script needs no lookup.
+    for member in ("catBold 0", "catFontSize 7", "catParagraph 8", "catColor 10", "catBorder 12",
+                   "catAlignment 13", "catKerning 16", "catRectangle 1", "catCircle 3",
+                   "catOblong 10", "catCustom 12"):
+        assert member in flat, member
+    # What is still open is said, not implied.
+    assert "colour" in flat.lower() and "not yet known" in flat
+
+
+def test_guide_topology_and_workflow_carry_the_live_confirmations():
+    topology = " ".join(guide.get_topic("topology")["body"].split())
+    assert "STALE_TOPOLOGY_TOKEN" in topology and "confirmed live on R428 SP6 (2026-11-10)" in topology
+    workflow = " ".join(guide.get_topic("workflow")["body"].split())
+    assert "confirmed live on R428 SP6 (2026-11-10)" in workflow
+    part = " ".join(guide.get_topic("recipe_part")["body"].split())
+    assert "catia_sketch_draw" in part and "4.3x" in part
 
 
 def test_guide_search():

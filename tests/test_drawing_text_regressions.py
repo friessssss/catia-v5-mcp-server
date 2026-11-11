@@ -20,7 +20,13 @@ import pytest
 from catia_mcp import drawing_text as dt
 from catia_mcp.errors import UnsupportedCapability
 from tests.fakes import PLMObject, make_part
-from tests.fakes_drawing import FAKE_TEXT_PROPERTIES, FakeTypeLib, WipingTable, WipingText
+from tests.fakes_drawing import (
+    FAKE_TEXT_PROPERTIES,
+    REAL_TEXT_PROPERTIES,
+    FakeTypeLib,
+    WipingTable,
+    WipingText,
+)
 from tests.test_drawing_overhaul import make_view, ok, setup
 
 BORDER = FAKE_TEXT_PROPERTIES["catBorder"]
@@ -238,9 +244,8 @@ def test_font_size_read_failures_follow_the_same_rules():
     assert "font_size" in report["unreadable"]
 
 
-def test_a_mid_text_failure_is_not_hidden_by_a_nameless_scan(monkeypatch):
-    monkeypatch.setattr(dt, "SCAN_IDS", range(40, 52))
-    cls = flaky(BORDER, 7, -1)
+def test_a_mid_text_failure_is_not_hidden_without_a_type_library():
+    cls = flaky(REAL_TEXT_PROPERTIES["catBorder"], 7, -1)
     text = cls("Text.1", "NOTE 5 SEE X", typelib=None).style(6, 1, frame=DIAMOND)
     with pytest.raises(UnsupportedCapability, match="Nothing was written"):
         dt.set_text_preserving(text, "NOTE 5 SEE Y", "match")
@@ -279,8 +284,8 @@ def test_edit_text_tool_surfaces_an_unreadable_property():
 
 @pytest.mark.parametrize("with_typelib", [True, False])
 def test_partial_override_does_not_narrow_preservation(monkeypatch, with_typelib):
-    monkeypatch.setattr(dt, "SCAN_IDS", range(40, 52))
-    monkeypatch.setenv(dt.ENV_OVERRIDE, f"catBorder={BORDER}")
+    border = BORDER if with_typelib else REAL_TEXT_PROPERTIES["catBorder"]
+    monkeypatch.setenv(dt.ENV_OVERRIDE, f"catBorder={border}")
     options = {} if with_typelib else {"typelib": None}
     text = WipingText("Text.1", "SEE NOTE 5", **options).style(10, 1, frame=DIAMOND).style(1, 3, bold=1, color=RED)
     report = dt.set_text_preserving(text, "SEE NOTE 7")
@@ -293,25 +298,27 @@ def test_partial_override_does_not_narrow_preservation(monkeypatch, with_typelib
     assert {"property": "frame", "start": 10, "length": 1, "value": "diamond"} in report["replayed"]
 
 
-def test_override_merges_over_the_scan_and_keeps_the_rest_nameless(monkeypatch):
-    monkeypatch.setattr(dt, "SCAN_IDS", range(40, 52))
+def test_override_merges_over_the_confirmed_defaults(monkeypatch):
+    """No type library: the override corrects the R428 values it names and
+    every other member keeps its confirmed value (no numeric scan: it would
+    replay catParagraph, which inserts line breaks)."""
     monkeypatch.setenv(dt.ENV_OVERRIDE, f"catBorder={BORDER}")
-    table = dt.property_table(WipingText("T", "X", typelib=None))
-    assert table.source == dt.SOURCE_ENV and table.named
-    assert table.ids["frame"] == BORDER and f"param_{BORDER}" not in table.ids
-    assert table.ids[f"param_{BOLD}"] == BOLD
-    assert table.members == {"catBorder": BORDER}
-    assert table.scanned == frozenset(k for k in table.ids if k.startswith("param_"))
-    # the partly nameless table is announced on a write
-    text = WipingText("Text.1", "SEE NOTE 5", typelib=None).style(1, 3, bold=1)
+    answers_to = {**REAL_TEXT_PROPERTIES, "catBorder": BORDER}  # this CATIA differs in one member
+    table = dt.property_table(WipingText("T", "X", typelib=None, ids=answers_to))
+    assert table.source == dt.SOURCE_ENV
+    assert table.ids["frame"] == BORDER and table.ids["bold"] == REAL_TEXT_PROPERTIES["catBold"]
+    assert table.members == {**REAL_TEXT_PROPERTIES, "catBorder": BORDER}
+    assert not any(key.startswith("param_") for key in table.ids)
+    text = WipingText("Text.1", "SEE NOTE 5", typelib=None, ids=answers_to).style(1, 3, bold=1)
     report = dt.set_text_preserving(text, "SEE NOTE 7")
-    assert any("numeric" in w for w in report["warnings"])
+    assert text.at(1) == {"bold": 1} and report["format_preserved"] is True
 
 
 def test_override_corrects_a_wrong_type_library_value(monkeypatch):
-    wrong = FakeTypeLib({"CatTextProperty": {**FAKE_TEXT_PROPERTIES, "catBold": 50}})
+    wrong = FakeTypeLib({"CatTextProperty": {**FAKE_TEXT_PROPERTIES, "catBold": 99}})
     monkeypatch.setenv(dt.ENV_OVERRIDE, f"catbold={BOLD}")  # member names are case-insensitive
-    text = WipingText("Text.1", "SEE NOTE 5", typelib=wrong).style(1, 3, bold=1).style(10, 1, frame=DIAMOND)
+    text = WipingText("Text.1", "SEE NOTE 5", typelib=wrong, ids=FAKE_TEXT_PROPERTIES)
+    text.style(1, 3, bold=1).style(10, 1, frame=DIAMOND)
     table = dt.property_table(text)
     assert table.ids["bold"] == BOLD and table.ids["frame"] == BORDER
     assert table.members["catBold"] == BOLD and "catbold" not in table.members
@@ -319,9 +326,8 @@ def test_override_corrects_a_wrong_type_library_value(monkeypatch):
     assert text.at(1) == {"bold": 1} and text.framed() == "7"
 
 
-def test_unknown_named_property_hint_says_the_override_adds(monkeypatch):
-    monkeypatch.setattr(dt, "SCAN_IDS", range(40, 52))
-    text = WipingText("Text.1", "SEE NOTE 5", typelib=None)
+def test_unknown_named_property_hint_says_the_override_adds():
+    text = WipingText("Text.1", "SEE NOTE 5", typelib=FakeTypeLib({"CatTextProperty": {"catItalic": 42}}))
     with pytest.raises(UnsupportedCapability, match="adds to") as error:
         dt.apply_format(text, 1, 3, {"bold": True})
     assert dt.ENV_OVERRIDE in str(error.value)

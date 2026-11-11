@@ -321,15 +321,19 @@ def geometry_rig(elements, distance=None):
     return MeasurementTools(connected(app)), service, part
 
 
-TOP = Geometry("Top", plane=[0, 0, 40, 1, 0, 0, 0, 1, 0], area_m2=0.006, perimeter_m=0.32, cog=[50, 30, 40])
+# Raw values as R428 SP6 returned them live (2026-11-10): area in m2, but
+# perimeter, length and radius already in mm (the "_m" keys are the raw
+# readings, whatever their unit).
+TOP = Geometry("Top", plane=[0, 0, 40, 1, 0, 0, 0, 1, 0], area_m2=0.006, perimeter_m=320.0, cog=[50, 30, 40])
+TOP_METRES = Geometry("TopMetres", plane=[0, 0, 40, 1, 0, 0, 0, 1, 0], area_m2=0.006, perimeter_m=0.32, cog=[50, 30, 40])
 SIDE = Geometry("Side", plane=[100, 0, 0, 0, 1, 0, 0, 0, 1])
 SLOPE = Geometry("Slope", plane=[0, 0, 0, 1, 0, 0, 0, math.cos(math.radians(30)), math.sin(math.radians(30))])
-EDGE = Geometry("EdgeZ", direction=[0, 0, 2], length_m=0.04)
-BORE = Geometry("Bore", axis=[0, 0, 1], radius_m=0.004, area_m2=0.001, perimeter_m=0.05, cog=[1, 2, 3])
-RIM = Geometry("Rim", circle_radius_m=0.004, length_m=2 * math.pi * 0.004)
-RIM_MM = Geometry("RimMm", circle_radius_m=4.0, length_m=2 * math.pi * 0.004)
+EDGE = Geometry("EdgeZ", direction=[0, 0, 2], length_m=40.0)
+BORE = Geometry("Bore", axis=[0, 0, 1], radius_m=4.0, area_m2=0.001, perimeter_m=50.0, cog=[1, 2, 3])
+RIM = Geometry("Rim", circle_radius_m=0.004, length_m=2 * math.pi * 4.0)  # radius in m
+RIM_MM = Geometry("RimMm", circle_radius_m=4.0, length_m=2 * math.pi * 4.0)  # as on R428
 VERTEX = Geometry("Corner", point=[1, 2, 3])
-ALL = [TOP, SIDE, SLOPE, EDGE, BORE, RIM, RIM_MM, VERTEX]
+ALL = [TOP, TOP_METRES, SIDE, SLOPE, EDGE, BORE, RIM, RIM_MM, VERTEX]
 
 
 def test_measure_between_reports_distance_and_computed_angle():
@@ -381,12 +385,23 @@ def test_3dx_element_measure_gains_radius_perimeter_cog_and_orientation():
     assert bore["area_mm2"] == 1000.0 and bore["perimeter_mm"] == 50.0
     assert bore["center_of_gravity_mm"] == [1, 2, 3]
     assert bore["radius_mm"] == 4.0 and bore["radius_source"] == "cylinder measurable"
-    assert "NOT field-verified" in bore["radius_unit_basis"]
+    assert "R428 SP6" in bore["radius_unit_basis"] and "not cross-checked" in bore["radius_unit_basis"]
+    assert "not cross-checked" in bore["perimeter_unit_basis"]  # not a planar face
     assert bore["orientation"] == {"kind": "axis", "direction": [0, 0, 1]}
 
     top = tools.execute("catia_measure_element", {"element": "Top"})["data"]
     assert top["orientation"]["kind"] == "plane" and top["orientation"]["normal"] == [0, 0, 1]
     assert "radius_mm" not in top
+    # Live on R428 SP6: 320 for the 100 x 60 face (0.4.0 reported 320000). The
+    # planar face area cross-checks the unit, so a release answering in metres
+    # is converted too, with a warning.
+    assert top["perimeter_mm"] == 320.0 and "raw mm" in top["perimeter_unit_basis"]
+    assert "_perimeter_raw" not in top
+    metres = tools.execute("catia_measure_element", {"element": "TopMetres"})
+    assert metres["data"]["perimeter_mm"] == 320.0 and "raw m;" in metres["data"]["perimeter_unit_basis"]
+    assert any("metres" in w for w in metres["warnings"])
+    edge = tools.execute("catia_measure_element", {"element": "EdgeZ"})["data"]
+    assert edge["length_mm"] == 40.0
 
     # A full circle's length settles the radius unit either way.
     rim = tools.execute("catia_measure_element", {"element": "Rim"})["data"]

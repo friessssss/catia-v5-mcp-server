@@ -56,7 +56,7 @@ def _shell_factory(rig: ModelRig, removes: float = 1000.0):
 
 
 def test_faces_carry_token_and_geometry(rig):
-    out = rig.call("catia_list_faces")
+    out = rig.call("catia_list_faces", {"detail": "full"})
     data = out["data"]
     assert out["ok"] and out["effects"]["modified"] is False
     assert data["count"] == 6 and data["returned"] == 6 and data["body"] == "PartBody"
@@ -84,14 +84,16 @@ def test_edges_and_vertices_carry_geometry(rig):
     edges = rig.cells("edges")
     assert len(edges) == 12
     assert sorted({e["length_mm"] for e in edges}) == [40.0, 60.0, 100.0]
-    assert all(e["type"] == "line" and "start_mm" in e and "direction" in e for e in edges)
+    assert all(e["type"] == "line" and "direction" in e for e in edges)
+    # End points come from the V5 measurable; R428's curve measurable has none.
+    assert all(("start_mm" in e) == (rig.platform == PLATFORM_V5) for e in edges)
     vertices = rig.cells("vertices")
     assert len(vertices) == 8 and vertices[0]["point_mm"] == [0.0, 0.0, 0.0]
 
 
 def test_cylinder_and_circle_descriptors(rig):
     rig.drill(radius=5.0)
-    faces = rig.cells("faces", type="cylinder")
+    faces = rig.cells("faces", type="cylinder", detail="full")
     assert len(faces) == 1
     assert faces[0]["radius_mm"] == 5.0 and faces[0]["axis_direction"] == [0.0, 0.0, 1.0]
     assert faces[0]["feature"] == "Hole.1"
@@ -126,7 +128,10 @@ def test_include_geometry_false_returns_tokens_only(rig):
 
 def test_bbox_on_request(rig):
     edge = rig.cells("edges", include_bbox=True, limit=1)[0]
-    assert edge["bbox_mm"] == {"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 40.0]}
+    if rig.platform == PLATFORM_V5:
+        assert edge["bbox_mm"] == {"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 40.0]}
+    else:  # no points on an R428 edge, so no box is invented
+        assert "bbox_mm" not in edge
 
 
 def test_empty_body_lists_nothing():
@@ -161,7 +166,12 @@ def test_filters_by_size_feature_point_and_pick(rig):
     assert len(rig.cells("edges", direction="z")) == 4
     assert len(rig.cells("edges", max_size=40)) == 4
     near = rig.cells("edges", near_point=[0, 0, 20], max_distance_mm=1)
-    assert len(near) == 1 and near[0]["distance_mm"] == 0.0
+    if rig.platform == PLATFORM_V5:
+        assert len(near) == 1 and near[0]["distance_mm"] == 0.0
+    else:  # R428 edges carry no position: a position filter drops them
+        assert near == []
+    near_face = rig.cells("faces", near_point=[50, 30, 40], max_distance_mm=1)
+    assert len(near_face) == 1 and near_face[0]["distance_mm"] == 0.0
     assert len(rig.cells("faces", feature="Pad.1")) == 6
     assert rig.cells("faces", feature="Hole.9") == []
     rig.drill()
@@ -503,11 +513,16 @@ def test_v5_listing_measured_with_an_unconfirmed_unit_is_not_served_once_it_prov
     assert topology.resolve(r.conn, r.part, token, "Face").ref is bar.faces[0].Reference
 
 
-def test_3dx_listing_never_carries_unit_bookkeeping_or_the_v5_unit_warning():
+def test_3dx_listing_never_carries_unit_bookkeeping():
     r = ModelRig(PLATFORM_3DX)
     _round_bar(r)
     out = r.call("catia_list_faces")
-    assert out["warnings"] == [] and all("_raw" not in c for c in out["data"]["cells"])
+    assert all("_raw" not in c for c in out["data"]["cells"])
+    # No straight edge to cross-check the unit on: since the R428 SP6 run of
+    # 2026-11-10 (lengths 1000 times too large, silently) that is said on
+    # 3DEXPERIENCE too, with its own wording.
+    assert len(out["warnings"]) == 1 and "R428 SP6" in out["warnings"][0]
+    assert "metres" not in out["warnings"][0]
 
 
 # ── legacy indices through references.topology_reference ──

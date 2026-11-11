@@ -22,9 +22,17 @@ Minimum distance has no V5-style GetMinimumDistance there: it is
 MeasurableBetween.DistanceMinTo(other, otherAxisSystem, oDistance, 6 point
 coordinates), the axis system being 12 values (origin, 3 axes).
 
-Units, live-checked on 3DEXPERIENCE R428 SP6 against a 100 x 60 x 40 mm
-block: volume and area come back in MKS (converted like V5); coordinates and
-DistanceMinTo come back in mm.
+Units, confirmed live on R428 SP6 (2026-11-10) against a 100 x 60 x 40 mm
+block with 4 mm pockets: volume and area come back in MKS (m3, m2; converted
+like V5); coordinates and DistanceMinTo come back in mm; and so do the
+scalar LENGTHS: MeasurableCurve.GetLength (60 / 100 / 40 for the block's
+edges), the cylinder GetRadius (4) and the surface GetPerimeter (320 for the
+100 x 60 face). Release 0.4.0 converted those three from metres like the
+area and reported them 1000 times too large; RAW_LENGTH_TO_MM_3DX is the
+factor now, and callers cross-check it where the geometry allows
+(catia_mcp.topology calibrates on the body's vertices, the face perimeter is
+checked against the face area). CATIA V5 lengths are still assumed MKS until
+a straight edge confirms them.
 
 InertiaService GetCOGPosition: an R428 SP6 smoke run returned [0.0, 0.0, 0.02] for a part whose centre of gravity is
 at z = 20 mm, i.e. metres. It is converted to mm by cross-checking against
@@ -36,6 +44,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from contextlib import contextmanager
 from typing import Any
 
 from catia_mcp.automation import (
@@ -53,12 +62,43 @@ from catia_mcp.introspect import find_enum
 M_TO_MM = 1000.0
 M2_TO_MM2 = 1e6
 M3_TO_MM3 = 1e9
+# Raw 3DEXPERIENCE scalar lengths (GetLength, GetRadius, GetPerimeter) are
+# already mm: confirmed live on R428 SP6 (2026-11-10).
+RAW_LENGTH_TO_MM_3DX = 1.0
+# The two units a raw length can be in, as factors to mm.
+LENGTH_SCALES = (1.0, M_TO_MM)
 
 UNIT_NOTE_3DX = (
-    "3DEXPERIENCE: volume/area converted from MKS (m3/m2) as on V5; coordinates and "
-    "distances are mm. Live-checked on R428 SP6 against a known block; other releases "
-    "may differ."
+    "3DEXPERIENCE: volume/area converted from MKS (m3/m2) as on V5; lengths, radii, "
+    "perimeters, coordinates and distances are read in mm. Confirmed live on R428 SP6 "
+    "(2026-11-10) against a known block; other releases may differ."
 )
+
+
+def perimeter_scale(raw_perimeter: float, area_mm2: float | None, default: float) -> tuple[float, str]:
+    """Factor from a raw PLANAR face perimeter to mm, and how it was decided.
+
+    A planar region satisfies P^2 >= 4*pi*A (equality for a disc), and the
+    area is trusted (m2, confirmed live on V5R20 and R428 SP6). The bound is
+    a floor, so it catches one direction only: a perimeter in metres read as
+    mm falls below it (0.32 against a 6000 mm2 face) and is converted as
+    metres. A reading that passes as mm is mm unless the face is a sliver
+    whose perimeter is 1000 times its area's disc. The opposite mistake
+    (mm multiplied by 1000, the 0.4.0 bug) cannot be caught by this bound;
+    it is excluded by `default` being the live-confirmed mm."""
+    low, high = LENGTH_SCALES
+    if area_mm2 is not None and area_mm2 > 0 and raw_perimeter > 0:
+        floor = 4 * math.pi * area_mm2 * (1 - 1e-6)
+        if (raw_perimeter * low) ** 2 >= floor:
+            if default == low:
+                return low, "raw mm; consistent with the face area (a value in metres would fall below P^2 >= 4*pi*A)"
+            return default, "raw assumed m; the face area cannot tell it from mm"
+        if (raw_perimeter * high) ** 2 >= floor:
+            return high, "raw m; read as mm it would fall below the face area's bound (P^2 >= 4*pi*A)"
+        return default, "unchecked: neither unit is consistent with the face area"
+    unit = "mm" if default == low else "m"
+    return default, f"raw assumed {unit}; not cross-checked against the face area"
+
 
 # Member names that identify each kind of typed measurable on 3DEXPERIENCE.
 # The key is also matched against the CATMeasurableType names
@@ -71,7 +111,10 @@ _KIND_MEMBERS = {
     "curve": ("GetLength", "Length"),
     "between": ("DistanceMinTo",),
     # Added for catia_measure_element / catia_measure_between. The member
-    # names follow the V5 Measurable vocabulary; UNVERIFIED on R428.
+    # names follow the V5 Measurable vocabulary. Confirmed live on R428 SP6
+    # (2026-11-10): the cylinder measurable (radius and axis of the pocket
+    # walls) and the line measurable (edge directions). Circle and sphere
+    # are still UNVERIFIED on R428.
     "circle": ("GetRadius", "Radius"),
     "cylinder": ("GetRadius", "Radius"),
     "sphere": ("GetRadius", "Radius"),
@@ -150,6 +193,66 @@ class Measurer:
         self._enum: dict[str, int] | None = None
         self._enum_read = False
         self.last_volume_source: str | None = None
+        # MeasurableService kept for the duration of service_scope().
+        self._scoped_service: Any | None = None
+        # Calling convention ("fill" or "out") that last worked per method.
+        self._conventions: dict[str, str] = {}
+        # Calls made, for the per-phase timing in diagnostics.
+        self.counters: dict[str, int] = {}
+
+    @property
+    def raw_length_to_mm(self) -> float:
+        """Platform default factor from a raw scalar length (Length, Radius,
+        Perimeter) to mm: 1 on 3DEXPERIENCE (confirmed live on R428 SP6,
+        2026-11-10), 1000 on CATIA V5 (MKS like the field-confirmed area and
+        volume; not field-verified for lengths). A default only: callers
+        cross-check it where they can."""
+        return RAW_LENGTH_TO_MM_3DX if self.conn.is_3dx else M_TO_MM
+
+    def _count(self, key: str) -> None:
+        self.counters[key] = self.counters.get(key, 0) + 1
+
+    @contextmanager
+    def service_scope(self):
+        """Fetch the 3DEXPERIENCE MeasurableService once for a burst of
+        measures (a topology listing asks it several times per cell, and
+        each fetch is two COM round trips: ActiveEditor, GetService). The
+        cached service is dropped on exit, so nothing outlives the call."""
+        if self._scoped_service is not None or not self.conn.is_3dx:
+            yield
+            return
+        try:
+            self._scoped_service = self.conn.editor_service("MeasurableService")
+        except Exception:
+            self._scoped_service = None
+        try:
+            yield
+        finally:
+            self._scoped_service = None
+
+    def read_array(self, obj: Any, method: str, count: int) -> list[float]:
+        """`count` numbers from obj.method, whichever way the member hands
+        them out: a filled array or scalar out-parameters. Each attempt is a
+        SystemService.Evaluate round trip, so the convention that worked for
+        a method name is tried first the next time (R428: GetCOfG and
+        GetPoint take scalars, GetPlane fills an array)."""
+        app = self.conn.app
+        first = self._conventions.get(method, "fill")
+        order = (first, "out" if first == "fill" else "fill")
+        error: Exception | None = None
+        for convention in order:
+            self._count("evaluate")
+            try:
+                if convention == "fill":
+                    values = call_fill_array(app, obj, method, count)
+                else:
+                    values = [float(v) for v in call_out_values(app, obj, method, count)]
+            except Exception as e:
+                error = e
+                continue
+            self._conventions[method] = convention
+            return values
+        raise error  # type: ignore[misc]
 
     def reset_session_state(self) -> None:
         """Forget the CATMeasurableType codes/enum read from the previous
@@ -158,6 +261,8 @@ class Measurer:
         self._codes = {}
         self._enum = None
         self._enum_read = False
+        self._scoped_service = None
+        self._conventions = {}
 
     # ── V5 ──
 
@@ -191,6 +296,9 @@ class Measurer:
     # ── 3DEXPERIENCE typed measurables ──
 
     def _service(self) -> Any:
+        if self._scoped_service is not None:
+            return self._scoped_service
+        self._count("get_service")
         return self.conn.editor_service("MeasurableService")
 
     def _candidate_codes(self, service: Any, kind: str) -> list[int]:
@@ -229,6 +337,7 @@ class Measurer:
             codes = [cached] + [c for c in codes if c != cached]
         last_error: Exception | None = None
         for code in codes:
+            self._count("get_measurable")
             try:
                 measurable = service.GetMeasurable(target, code)
             except Exception as e:
@@ -261,12 +370,8 @@ class Measurer:
 
     def _triple(self, obj: Any, method: str) -> list[float]:
         """x, y, z from either scalar out-parameters or a filled array."""
-        app = self.conn.app
-        try:
-            values = call_out_values(app, obj, method, 3)
-            return [float(v) for v in values]
-        except Exception:
-            return call_fill_array(app, obj, method, 3)
+        self._conventions.setdefault(method, "out")
+        return self.read_array(obj, method, 3)
 
     def _targets(self, part: Any, obj: Any) -> list[Any]:
         """3DEXPERIENCE GetMeasurable takes an AnyObject: try the object, then
@@ -384,11 +489,7 @@ class Measurer:
     def plane(self, ref: Any) -> list[float]:
         """GetPlane components: origin (3), first axis (3), second axis (3)."""
         if self.conn.is_3dx:
-            measurable = self.measurable_3dx(ref, "plane")
-            try:
-                return call_fill_array(self.conn.app, measurable, "GetPlane", 9)
-            except Exception:
-                return [float(v) for v in call_out_values(self.conn.app, measurable, "GetPlane", 9)]
+            return self.read_array(self.measurable_3dx(ref, "plane"), "GetPlane", 9)
         return call_fill_array(self.conn.app, self.v5_measurable(ref), "GetPlane", 9)
 
     def min_distance(self, ref1: Any, ref2: Any) -> dict[str, Any]:
@@ -495,11 +596,13 @@ class Measurer:
         then gives the body's extreme along that axis, curved faces
         included, in six calls and without creating geometry.
 
-        UNVERIFIED live: that DistanceMinTo honours a translated axis system
-        for an origin plane of the same part. Each result is therefore
-        checked against the closest point CATIA returns on the body; any
-        disagreement raises UnsupportedCapability and the caller falls back
-        to the vertex sweep."""
+        Confirmed live on R428 SP6 (2026-11-10): the 100 x 60 x 40 mm block
+        came back as -50..50, -30..30, 0..40 through this route, so
+        DistanceMinTo honours a translated axis system for an origin plane
+        of the same part. Each result is still checked against the closest
+        point CATIA returns on the body; any disagreement raises
+        UnsupportedCapability and the caller falls back to the vertex sweep.
+        A body with curved extremes is not yet checked live."""
         if not self.conn.is_3dx:
             raise UnsupportedCapability("Measure-service extremes need 3DEXPERIENCE.")
         app = self.conn.app

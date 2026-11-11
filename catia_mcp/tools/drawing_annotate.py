@@ -22,7 +22,7 @@ repository), and implemented as found there:
   3.5 mm; view.GDTs was empty. datum feature symbols have no automation
   object at all.
 
-Live finding on R428 (0.4.0): DrawingText.Text wipes every substring
+Confirmed live on R428 SP6 (2026-11-10): DrawingText.Text wipes every substring
 property and SetParameterOnSubString positions are 1-BASED, so a frame
 around part of a text (the diamond around a note number) must be applied
 after the content and with a 1-based start. Every formatting write here goes
@@ -71,11 +71,16 @@ from catia_mcp.tools.drawing import DraftingTools, amend_error
 # unverified on R428).
 _DIM_FRAME_CHOICES = sorted([*DIM_FRAMES, *DIM_FRAME_ALIASES, "reference"])
 
-# Text frames: drawing_model.TEXT_FRAMES (CatTextFrameType, field-proven:
-# none 0, rectangle 1, circle 3, diamond 5). triangle = 6 follows the V5 enum
-# order and is UNVERIFIED on R428: read back and flagged in the result.
-_UNVERIFIED_TEXT_FRAMES: dict[str, int] = {"triangle": 6}
-_TEXT_FRAME_CHOICES = sorted([*TEXT_FRAMES, *_UNVERIFIED_TEXT_FRAMES])
+# Text frames: drawing_model.TEXT_FRAMES (CatTextFrameType). The values,
+# triangle = 6 included, are those of the R428 SP6 type library (confirmed
+# live, 2026-11-10); rectangle, circle and diamond were also seen on a sheet.
+# Shapes nobody looked at yet stay flagged in the result.
+_SEEN_TEXT_FRAMES = frozenset({"none", "rectangle", "circle", "diamond"})
+_FLAG_SHAPES = ("none", "rectangle", "circle", "diamond", "triangle")
+_UNVERIFIED_TEXT_FRAMES: dict[str, int] = {
+    name: TEXT_FRAMES[name] for name in _FLAG_SHAPES if name not in _SEEN_TEXT_FRAMES
+}
+_TEXT_FRAME_CHOICES = sorted(_FLAG_SHAPES)
 
 
 def _text_frame(shape: str) -> tuple[int, bool]:
@@ -684,8 +689,8 @@ class DrawingAnnotateTools:
             fmt = self.drafting._format_of(text)
             warnings.append(
                 "The frame was applied to a character range (SetParameterOnSubString catBorder, "
-                "1-based) with the CatTextFrameType code field-proven for whole texts; unverified "
-                "for ranges on R428: check with catia_screenshot."
+                "1-based) with the CatTextFrameType code. Confirmed live on R428 SP6 for a "
+                "rectangle; other shapes on a range are unverified: check with catia_screenshot."
             )
         self.conn.refresh_display()
         name = str(safe_get(text, "Name", "<text>"))

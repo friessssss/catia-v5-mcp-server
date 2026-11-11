@@ -391,26 +391,64 @@ def test_closing_a_window_activates_the_previous_one():
     assert app.ActiveEditor is None and app.ActiveWindow is None
 
 
-def test_drawing_text_substring_properties_are_one_based_and_wiped_by_text():
+def test_drawing_text_behaves_like_r428_sp6():
+    """What the first live run measured on R428 SP6 (2026-11-10), so that a
+    --mock run exercises the same rules as CATIA."""
     app = Application()
     view = app.create("Drawing").ActiveObject.Sheets.ActiveSheet.Views.ActiveView
     text = view.Texts.Add("ABCDEFGHIJ", 10, 20)
-    border = app.mock_enums["CatTextProperty"]["catBorder"]
-    text.SetParameterOnSubString(border, 3, 2, 5)
-    assert [text.GetParameterOnSubString(border, p, 1) for p in range(1, 11)] == [0, 0, 5, 5, 0, 0, 0, 0, 0, 0]
-    assert text.GetParameterOnSubString(border, 0, 0) == 0, "a mixed whole-text read is 0 in the mock"
-    text.SetParameterOnSubString(border, 0, 0, 1)
-    assert text.GetParameterOnSubString(border, 0, 0) == 1
+    assert text.Name == "Text 1"  # a space, not 'Text.1'
+    enum = app.mock_enums["CatTextProperty"]
+    assert (enum["catBold"], enum["catFontSize"], enum["catParagraph"], enum["catBorder"]) == (0, 7, 8, 12)
+    assert app.mock_enums["CatTextFrameType"]["catCustom"] == 12
+    border = enum["catBorder"]
+
+    def read(code):
+        return [text.GetParameterOnSubString(code, p, 1) for p in range(12)]
+
+    # 1-based; a read at 0 is the whole text (0 when mixed).
+    text.SetParameterOnSubString(border, 3, 2, 1)
+    assert read(border) == [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert text.GetParameterOnSubString(border, 0, 0) == 0
+    # A read past the end answers for the last character; a write there does nothing.
+    text.SetParameterOnSubString(border, 3, 2, 0)
+    text.SetParameterOnSubString(border, 10, 1, 1)
+    assert read(border) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+    text.SetParameterOnSubString(border, 10, 1, 0)
+    text.SetParameterOnSubString(border, 11, 1, 1)
+    assert read(border) == [0] * 12
+    # A start of 0 is the whole text whatever the count.
+    text.SetParameterOnSubString(border, 0, 1, 1)
+    assert read(border) == [1] * 12 and text.GetParameterOnSubString(border, 0, 0) == 1
+    # Defaults that are not formatting; the font size parameter is 1/1000 mm.
+    assert text.GetParameterOnSubString(enum["catColor"], 3, 1) == 255
+    text.SetParameterOnSubString(enum["catColor"], 3, 1, 1)  # the low byte stays 255
+    assert text.GetParameterOnSubString(enum["catColor"], 3, 1) == 255
+    assert text.GetParameterOnSubString(enum["catCharRatio"], 3, 1) == 100
+    assert text.GetParameterOnSubString(enum["catFontSize"], 3, 2) == 3500
+    assert text.GetFontSize(3, 1) == 3.5
+    # Setting one of an exclusive pair clears the other.
+    text.SetParameterOnSubString(enum["catUnderline"], 3, 2, 1)
+    text.SetParameterOnSubString(enum["catOverline"], 3, 2, 1)
+    assert text.GetParameterOnSubString(enum["catUnderline"], 3, 1) == 0
+    # catPlain does not read back.
+    text.SetParameterOnSubString(enum["catPlain"], 3, 2, 1)
+    assert text.GetParameterOnSubString(enum["catPlain"], 3, 2) == 0
+    # WrappingWidth cannot be read on a text that has none.
+    with pytest.raises(MockError, match="WrappingWidth"):
+        _ = text.WrappingWidth
+    # A content write wipes the per-character properties; the whole-text
+    # frame and font survive.
     text.FrameType = 5
     text.SetFontSize(0, 0, 7.0)
+    text.SetParameterOnSubString(enum["catBold"], 3, 2, 1)
     text.Text = "ABCDEFGHIJ"
-    assert text.GetParameterOnSubString(border, 0, 0) == 0
-    assert text.FrameType == 0
-    assert text.GetFontSize(0, 0) == 7.0
-    text.SetParameterOnSubString(border, 0, 2, 5)
-    assert [text.GetParameterOnSubString(border, p, 1) for p in (1, 2)] == [5, 0], (
-        "a range starting at 0 only reaches character 1 (assumed clipping)"
-    )
+    assert read(border) == [0] * 12 and read(enum["catBold"]) == [0] * 12
+    assert text.FrameType == 5 and text.GetFontSize(0, 0) == 7.0
+    assert text.GetParameterOnSubString(enum["catFontSize"], 0, 0) == 7000
+    # catParagraph is an action: a line break after the range.
+    text.SetParameterOnSubString(enum["catParagraph"], 3, 2, 1)
+    assert text.Text == "ABCD\nEFGHIJ"
     view.Texts.Remove(1)
     assert view.Texts.Count == 0
 

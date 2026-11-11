@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "catia-v5-mcp-server"
-version = "0.4.0"
+version = "0.4.1"
 description = "MCP Server for CATIA V5 and CATIA 3DEXPERIENCE (V6) - Connect AI agents to Dassault Systèmes CATIA via COM Automation"
 readme = "README.md"
 license = "MIT"

@@ -1,8 +1,9 @@
 """Offline tests for catia_mcp.drawing_text, the safe text layer.
 
-The doubles (tests/fakes_drawing.py) model the live R428 finding: a content
-write wipes every character property, and substring positions are 1-based
-(position 0 with a non-zero length raises). They prove orchestration and the
+The doubles (tests/fakes_drawing.py) model what was measured live on R428 SP6
+(2026-11-10): a content write wipes every character property, substring
+positions are 1-based, a start of 0 is the whole text and a position past the
+end answers for the last character. They prove orchestration and the
 position arithmetic, not live CATIA behaviour.
 """
 
@@ -15,6 +16,7 @@ from catia_mcp.errors import InvalidArgument, UnsupportedCapability
 from tests.fakes_drawing import (
     DEFAULT_FONT,
     FAKE_TEXT_PROPERTIES,
+    REAL_TEXT_PROPERTIES,
     FakeTypeLib,
     StubText,
     WipingTable,
@@ -46,13 +48,20 @@ def test_double_wipes_on_content_write_and_is_one_based():
     text.FrameType = 3
     assert text.framed() == "5"
     text.Text = "SEE NOTE 5"
-    assert text.framed() == "" and text.FrameType == 0  # wiped, even for equal content
-    with pytest.raises(ValueError, match="1-based"):
-        text.SetParameterOnSubString(BORDER, 0, 1, DIAMOND)
-    with pytest.raises(ValueError):
-        text.GetParameterOnSubString(BORDER, 10, 2)  # past the end
-    text.SetParameterOnSubString(BORDER, 0, 0, DIAMOND)  # the whole-text form
+    assert text.framed() == "" and text.FrameType == 3  # characters wiped, whole-text frame kept
+    text.SetParameterOnSubString(BORDER, 3, 2, 1)
+    assert text.framed() == "E "  # 1-based: characters 3 and 4
+    text.SetParameterOnSubString(BORDER, 0, 0, 0)
+    text.SetParameterOnSubString(BORDER, 0, 1, DIAMOND)  # a start of 0 is the whole text
     assert text.framed() == "SEE NOTE 5"
+    text.SetParameterOnSubString(BORDER, 0, 0, 0)
+    text.SetParameterOnSubString(BORDER, 10, 1, DIAMOND)
+    assert text.GetParameterOnSubString(BORDER, 11, 1) == DIAMOND  # past the end: the last character
+    assert text.GetParameterOnSubString(BORDER, 0, 0) == 0  # mixed
+    text.SetParameterOnSubString(BORDER, 11, 1, 0)  # past the end: nothing, no error
+    assert text.framed() == "5"
+    with pytest.raises(RuntimeError):
+        text.WrappingWidth  # noqa: B018 - the read raises on a default text
 
 
 # ── CatTextProperty resolution ──
@@ -63,19 +72,22 @@ def test_property_values_come_from_the_type_library_not_from_constants():
     assert table.source == dt.SOURCE_TYPELIB
     assert table.ids["bold"] == FAKE_TEXT_PROPERTIES["catBold"]
     assert table.ids["frame"] == BORDER
-    assert table.ids["strikethrough"] == FAKE_TEXT_PROPERTIES["catStrikeThru"]
+    assert table.ids["strikethrough"] == FAKE_TEXT_PROPERTIES["catStrikethrough"]
     assert table.ids["catKerning"] == FAKE_TEXT_PROPERTIES["catKerning"]  # unnamed members keep theirs
+    # Not per-character values: never among the replayed ids.
+    assert not {"catParagraph", "catPlain", "catAlignment", "catFontSize", "catFontName"} & set(table.ids)
+    assert table.special["catparagraph"] == FAKE_TEXT_PROPERTIES["catParagraph"]
 
     dt.reset_cache()
     other = FakeTypeLib({"CatTextProperty": {"catBold": 7, "catBorder": 9}})
     assert dt.property_table(note(typelib=other)).ids == {"bold": 7, "frame": 9}
 
 
-def test_environment_override_and_numeric_scan(monkeypatch):
+def test_environment_override_and_confirmed_defaults(monkeypatch):
     # The override corrects or adds members; the rest of the type library stays.
     monkeypatch.setenv(dt.ENV_OVERRIDE, "catBold=3, catBorder=12")
     table = dt.property_table(note())
-    assert table.source == dt.SOURCE_ENV and table.named and not table.scanned
+    assert table.source == dt.SOURCE_ENV
     assert (table.ids["bold"], table.ids["frame"]) == (3, 12)
     assert table.ids["color"] == FAKE_TEXT_PROPERTIES["catColor"]
     assert table.ids["catKerning"] == FAKE_TEXT_PROPERTIES["catKerning"]
@@ -88,10 +100,18 @@ def test_environment_override_and_numeric_scan(monkeypatch):
         dt.property_table(note())
     monkeypatch.delenv(dt.ENV_OVERRIDE)
     dt.reset_cache()  # forget the type library read above
-    scan = dt.property_table(note(typelib=None))
-    assert scan.source == dt.SOURCE_SCAN and not scan.named
-    assert scan.scanned == frozenset(scan.ids)
-    assert scan.ids["param_0"] == 0 and len(scan.ids) == len(dt.SCAN_IDS)
+    # No type library: the values of the R428 SP6 type library (confirmed live).
+    default = dt.property_table(note(typelib=None))
+    assert default.source == dt.SOURCE_DEFAULT
+    assert default.members == REAL_TEXT_PROPERTIES == dt.R428_TEXT_PROPERTIES
+    assert (default.ids["bold"], default.ids["frame"], default.ids["color"]) == (0, 12, 10)
+    assert default.special == {
+        "catfontsize": 7, "catparagraph": 8, "catplain": 9, "catfontname": 11, "catalignment": 13,
+    }
+    # A member of a later release is reported, never replayed blindly.
+    dt.reset_cache()
+    later = dt.property_table(note(typelib=FakeTypeLib({"CatTextProperty": {"catBold": 1, "catSparkle": 2}})))
+    assert later.ids == {"bold": 1} and later.unknown == {"catSparkle": 2}
 
 
 # ── snapshot ──
@@ -173,7 +193,9 @@ def test_substring_lookup_is_one_based_and_refuses_ambiguity():
 
 
 def test_named_property_without_a_known_enum_value_is_typed_unsupported():
-    text = note(typelib=None)
+    # An enum that lacks catBold; the double itself answers to the usual ids.
+    partial = FakeTypeLib({"CatTextProperty": {"catItalic": FAKE_TEXT_PROPERTIES["catItalic"]}})
+    text = note(typelib=partial, ids=FAKE_TEXT_PROPERTIES)
     with pytest.raises(UnsupportedCapability, match="CATIA_MCP_CATTEXTPROPERTY"):
         dt.apply_format(text, 1, 3, {"bold": True})
     assert text.calls == []
@@ -181,6 +203,15 @@ def test_named_property_without_a_known_enum_value_is_typed_unsupported():
     report = dt.apply_format(text, 1, 3, {str(BOLD): 1, "font_name": "ISO"})
     assert text.at(1) == {"bold": 1, "font": "ISO"} and text.at(4) == {}
     assert [row["property"] for row in report["applied"]] == [str(BOLD), "font_name"]
+
+
+def test_without_a_type_library_the_confirmed_r428_values_are_used():
+    text = note(typelib=None)
+    report = dt.apply_format(text, 10, 1, {"frame": "diamond", "bold": True})
+    assert report["enum_source"] == dt.SOURCE_DEFAULT
+    assert ("SetParameterOnSubString", 12, 10, 1, DIAMOND) in text.calls
+    assert ("SetParameterOnSubString", 0, 10, 1, 1) in text.calls
+    assert text.framed() == "5" and all(row["verified"] for row in report["applied"])
 
 
 def test_stub_api_and_bad_properties_are_typed():
@@ -257,11 +288,16 @@ def test_growth_shrink_and_proportional():
 
 
 def test_whole_text_frame_is_put_back():
-    text = note("5")
+    text = note("5", wipe_frame_type=True)  # a content write that drops the frame
     text.FrameType = DIAMOND
     report = dt.set_text_preserving(text, "6")
     assert text.FrameType == DIAMOND
     assert report["whole_text_restored"] == {"FrameType": DIAMOND} and report["format_preserved"] is True
+    # What R428 SP6 does (confirmed live): the whole-text frame survives.
+    text = note("5")
+    text.FrameType = DIAMOND
+    report = dt.set_text_preserving(text, "6")
+    assert text.FrameType == DIAMOND and report["whole_text_restored"] == {}
 
 
 def test_explicit_runs_define_the_new_format():
@@ -304,14 +340,14 @@ def test_stub_api_refuses_before_writing_unless_told_to_drop_the_format():
     assert report["format_after"]["uniform"] is True
 
 
-def test_replay_works_without_property_names(monkeypatch):
-    """No type library: properties are copied back by numeric id."""
-    monkeypatch.setattr(dt, "SCAN_IDS", range(40, 52))  # the double's ids
+def test_replay_works_without_a_type_library():
+    """No type library: the confirmed R428 values, by name, and a warning."""
     text = note(typelib=None).style(10, 1, frame=DIAMOND)
     report = dt.set_text_preserving(text, "SEE NOTE 8", "match")
     assert text.framed() == "8" and report["format_preserved"] is True
-    assert report["enum_source"] == dt.SOURCE_SCAN
-    assert report["replayed"] == [{"property": f"param_{BORDER}", "start": 10, "length": 1, "value": DIAMOND}]
+    assert report["enum_source"] == dt.SOURCE_DEFAULT
+    assert report["replayed"] == [{"property": "frame", "start": 10, "length": 1, "value": "diamond"}]
+    assert any("R428 SP6" in w for w in report["warnings"])
 
 
 def test_lost_formatting_is_reported():

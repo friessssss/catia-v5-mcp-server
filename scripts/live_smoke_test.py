@@ -15,8 +15,24 @@ exactly like Claude Code reaches it; that exercises the service, its
 timeouts and the image transport end to end.
 
 Steps marked EYES ran without error but their effect cannot be checked from
-the tool result (undo/redo, view orientation): look at the CATIA window and
-note in the report whether it did what the step says.
+the tool result (view orientation, which letters carry a frame). At the end
+the script asks about each one ("did CATIA show ...? y/n"): a yes turns the
+row into PASS, a no into FAIL, Enter leaves it EYES. The answers are stored
+in the report (--no-ask skips the questions).
+
+Expected values come from first principles, not from a previous run: the
+block is x -50..50, y -30..30, z 0..40 mm; four blind holes of radius 4 are
+cut 20 mm deep from z = 0 at (20, 0), (0, 20), (-20, 0), (0, -20); one
+vertical corner edge is filleted with radius 2; a boss of radius 10 on the
+Z axis is padded 60 mm from z = 0, so 20 mm of it stands proud of the top.
+Every failed postcondition says "expected ..., actual ...".
+
+First live run (R428 SP6, 2026-11-10, server 0.4.0): 59 PASS, 5 FAIL. Three
+of the FAILs were this script's own mistakes and are fixed here: a fillet on
+an edge name listed before the solid changed (the server rightly answered
+STALE_TOPOLOGY_TOKEN), a boss that lay entirely inside the block (the
+boolean rightly answered FEATURE_NO_EFFECT), and the hard-coded text name
+'Text.1' (R428 names a new text 'Text 1').
 
 Tools a server build does not have (UNKNOWN_TOOL) are SKIP rows, so the same
 script runs against older servers.
@@ -38,6 +54,7 @@ Usage (Windows, CATIA started and, for 3DEXPERIENCE, logged in):
     python scripts/live_smoke_test.py --url http://127.0.0.1:8765/mcp  (via the service)
     python scripts/live_smoke_test.py --platform-checks   (also the read-only platform tools)
     python scripts/live_smoke_test.py --platform-only --platform-bom "<title>"   (only those)
+    python scripts/live_smoke_test.py --no-ask    (do not ask about the EYES rows)
     python scripts/live_smoke_test.py --mock      (offline: the fake session, no CATIA)
 """
 
@@ -49,6 +66,7 @@ import base64
 import contextlib
 import getpass
 import json
+import math
 import os
 import re
 import socket
@@ -62,6 +80,24 @@ from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 BLOCK = (100.0, 60.0, 40.0)
+SCRIPT_VERSION = 2
+# The four blind holes: radius, depth (cut from z = 0 upwards) and distance of
+# their axes from the Z axis.
+HOLE_RADIUS, HOLE_DEPTH, HOLE_OFFSET = 4.0, 20.0, 20.0
+# One vertical corner edge of the block (40 mm long) is rounded.
+FILLET_RADIUS = 2.0
+# The boss: a cylinder on the Z axis from z = 0 to z = 60. Radius 10 stays
+# clear of the holes (which reach in to 16 mm from the axis); the block ends
+# at z = 40, so a 20 mm stub is the only material the boolean can add.
+BOSS_RADIUS, BOSS_HEIGHT = 10.0, 60.0
+BOSS_PROUD = BOSS_HEIGHT - BLOCK[2]
+FILLET_VOLUME = -(4.0 - math.pi) / 4.0 * FILLET_RADIUS**2 * BLOCK[2]
+BOSS_ADDED_VOLUME = math.pi * BOSS_RADIUS**2 * BOSS_PROUD
+# Faces: block 6 + 4 holes x (wall + floor) + fillet 1 + boss wall + boss top.
+FACES_BLOCK = 6
+FACES_AFTER_PATTERN = FACES_BLOCK + 4 * 2
+FACES_AFTER_FILLET = FACES_AFTER_PATTERN + 1
+FACES_AFTER_BOSS = FACES_AFTER_FILLET + 2
 # Characters of each tool output kept in the report. The scrubber reads the
 # whole output first: a cut JSON document cannot be parsed, and its titles and
 # ids would then pass unseen.
@@ -111,6 +147,9 @@ class InProcess:
         """Input schema of every registered tool (listed or not)."""
         return {name: dict(schema) for name, schema in self.server._schemas.items()}
 
+    async def server_info(self) -> dict[str, Any]:
+        return pick_server_info(self.server.status())
+
     def is_3dx(self, _connect_text: str) -> bool:
         return bool(self.server.connection.is_3dx)
 
@@ -135,6 +174,7 @@ class OverHttp:
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._queue: asyncio.Queue[tuple[str, dict[str, Any] | None, asyncio.Future] | None] | None = None
         self._task: asyncio.Task | None = None
+        self._initialize_version: str | None = None
 
     async def open(self) -> None:
         self._queue = asyncio.Queue()
@@ -170,6 +210,7 @@ class OverHttp:
                 session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
                 info = await session.initialize()
                 server = getattr(info, "serverInfo", None)
+                self._initialize_version = getattr(server, "version", None)
                 print(
                     f"Connected to {self.url}: {getattr(server, 'name', '?')} "
                     f"{getattr(server, 'version', '?')}"
@@ -216,6 +257,27 @@ class OverHttp:
         tool_schema() then asks catia_find_tools)."""
         return await self._request("tools/list", None)
 
+    async def server_info(self) -> dict[str, Any]:
+        """Version and commit of the running service, from its /health probe
+        (which never calls CATIA). Loopback only, no proxy."""
+        import httpx
+
+        info: dict[str, Any] = {}
+        try:
+            async with httpx.AsyncClient(
+                headers=self.headers, timeout=5.0, trust_env=False
+            ) as client:
+                response = await client.get(health_url(self.url))
+            if response.status_code == 200:
+                info = pick_server_info(response.json())
+            else:
+                info = {"health_error": f"HTTP {response.status_code}"}
+        except Exception as e:  # noqa: BLE001 -- the header is best effort
+            info = {"health_error": type(e).__name__}
+        if not info.get("version") and self._initialize_version:
+            info["version"] = self._initialize_version
+        return info
+
     def is_3dx(self, connect_text: str) -> bool:
         return "3DEXPERIENCE" in connect_text
 
@@ -228,6 +290,25 @@ class OverHttp:
         if self._queue is not None and self._task is not None and not self._task.done():
             await self._queue.put(None)
             await self._task
+
+
+def health_url(mcp_url: str) -> str:
+    """The service's /health probe next to its /mcp endpoint."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(mcp_url)
+    return urlunsplit((parts.scheme, parts.netloc, "/health", "", ""))
+
+
+# Only these /health fields go into the report header: the payload also holds
+# the window caption and the log path, which name the site and the user.
+_SERVER_INFO_KEYS = ("version", "commit", "toolset", "tools", "tools_listed")
+
+
+def pick_server_info(health: Any) -> dict[str, Any]:
+    if not isinstance(health, dict):
+        return {}
+    return {key: health[key] for key in _SERVER_INFO_KEYS if health.get(key) is not None}
 
 
 def _text_of(result: Any) -> str:
@@ -526,6 +607,11 @@ def scrub_report(report: dict[str, Any], keep: tuple[str, ...]) -> dict[str, Any
         scrubber.learn(row.get("args", {}))
     cleaned: dict[str, Any] = {}
     for name, value in report.items():
+        if name in ("server", "script"):
+            # Version, commit hash and tool counts: nothing to scrub, and a
+            # commit hash must not be mistaken for a digit run.
+            cleaned[name] = value
+            continue
         if name != "results":
             cleaned[name] = scrubber.value(value)
             continue
@@ -710,6 +796,15 @@ class Runner:
         )
         print(f"[SKIP] {name} {note}")
 
+    def fail(self, name: str, note: str, args: dict[str, Any] | None = None) -> None:
+        """Record a step that could not be attempted because an earlier one
+        did not deliver what it needs (never a silent omission)."""
+        self.rows.append(
+            {"tool": name, "args": args or {}, "ok": False, "status": "FAIL", "seconds": 0.0,
+             "note": note, "output": ""}
+        )
+        print(f"[FAIL] {name} {note}")
+
     def call(
         self,
         name: str,
@@ -720,6 +815,7 @@ class Runner:
         eyes: str | None = None,
         expect_code: str | None = None,
         skip_codes: dict[str, str] | None = None,
+        verified_by: Callable[[str], str | None] | None = None,
     ) -> tuple[bool, str]:
         """Run one tool and record a row. Never raises: a transport or
         server exception is a FAIL row, so one broken step cannot end the
@@ -727,7 +823,9 @@ class Runner:
         (for image content). `eyes` marks a step whose effect only a human
         can confirm in the CATIA window. `expect_code` makes a failure with
         that code the PASS condition (a refusal the step is there to see);
-        `skip_codes` maps failure codes to the reason they are a SKIP."""
+        `skip_codes` maps failure codes to the reason they are a SKIP.
+        `verified_by` reads the result of an `eyes` step: when it returns a
+        note, the tool proved the effect itself and the row is a PASS."""
         started = time.perf_counter()
         code = None
         try:
@@ -754,14 +852,16 @@ class Runner:
             except AssertionError as e:
                 ok, note = False, f"postcondition failed: {e}"
             except Exception as e:  # noqa: BLE001
-                ok, note = False, f"postcondition error: {e}"
+                ok, note = False, f"postcondition error: {type(e).__name__}: {e}"
         if code == "FEATURE_NO_EFFECT":
-            note = "feature had no effect"
+            note = "expected the feature to change the solid, actual: FEATURE_NO_EFFECT"
         if expect_code is not None and result is not None:
             if code == expect_code:
                 ok, note = True, f"refused with {expect_code} as expected"
             elif ok:
-                ok, note = False, f"expected {expect_code}, but the call succeeded"
+                ok, note = False, f"expected the refusal {expect_code}, actual: the call succeeded"
+            else:
+                note = f"expected the refusal {expect_code}, actual: {code or 'an uncoded error'}"
         status = "PASS" if ok else "FAIL"
         if not ok and allow_unsupported and code == "UNSUPPORTED_CAPABILITY":
             status, note = "SKIP", "unsupported on this platform (expected)"
@@ -769,7 +869,15 @@ class Runner:
             status, note = "SKIP", "tool not in this server build"
         if not ok and skip_codes and code in skip_codes:
             status, note = "SKIP", skip_codes[code]
-        if ok and eyes:
+        proof = None
+        if ok and eyes and verified_by is not None:
+            try:
+                proof = verified_by(text)
+            except Exception:  # noqa: BLE001 -- no proof: a human looks
+                proof = None
+        if ok and eyes and proof:
+            note = " ".join(filter(None, [note, proof]))
+        elif ok and eyes:
             status, note = "EYES", " ".join(filter(None, [note, f"check in CATIA: {eyes}"]))
         row = {
             "tool": name,
@@ -783,6 +891,8 @@ class Runner:
         }
         if code:
             row["code"] = code
+        if status == "EYES":
+            row["eyes"] = eyes
         if result is not None:
             images = _images_of(result)
             if images:
@@ -799,18 +909,263 @@ class Runner:
 def check_volume(text: str) -> str:
     volume = find_key(payload_of(text), "volume_mm3")
     expected = BLOCK[0] * BLOCK[1] * BLOCK[2]
-    assert isinstance(volume, (int, float)), f"volume unavailable: {volume}"
+    assert isinstance(volume, (int, float)), f"expected a volume of {expected} mm3, actual {volume!r}"
     ratio = volume / expected
     assert abs(ratio - 1) < 0.01, (
-        f"volume {volume} mm3, expected {expected} (ratio {ratio:g}; 1e-9 or 1e9 "
+        f"expected a volume of {expected} mm3, actual {volume} (ratio {ratio:g}; 1e-9 or 1e9 "
         "means the unit convention differs on this platform)"
     )
     return f"volume {volume:.1f} mm3 OK"
 
 
 def check_removed(text: str) -> str:
-    assert "removed" in text.lower(), "no material removal reported"
+    assert "removed" in text.lower(), (
+        "expected the result to report removed material, actual: no removal reported"
+    )
     return "material removed"
+
+
+def check_volume_delta(expected: float, what: str, tolerance: float = 0.02):
+    """The feature's own before/after measurement (effects.volume_delta_mm3)
+    against the value computed from the geometry. A result that carries no
+    delta (older servers) passes with a note."""
+
+    def check(text: str) -> str:
+        try:
+            delta = find_key(payload_of(text), "volume_delta_mm3")
+        except ValueError:
+            delta = None
+        if not isinstance(delta, (int, float)):
+            return "no volume_delta_mm3 in the result (not checked)"
+        assert abs(delta - expected) <= max(abs(expected) * tolerance, 0.5), (
+            f"expected a volume change of {expected:+.1f} mm3 ({what}), actual {delta:+.1f} mm3"
+        )
+        return f"volume {delta:+.1f} mm3 OK ({what})"
+
+    return check
+
+
+def cells_of(text: str) -> list[dict[str, Any]] | None:
+    """The faces / edges a listing tool returned: data.cells (0.4.0), or the
+    older 'faces' / 'edges' keys, or a bare list."""
+    try:
+        data = payload_of(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        data = next(
+            (data[key] for key in ("cells", "faces", "edges") if isinstance(data.get(key), list)),
+            None,
+        )
+    if not isinstance(data, list):
+        return None
+    return [cell for cell in data if isinstance(cell, dict)]
+
+
+def cell_ref(cell: dict[str, Any]) -> str | None:
+    """What to pass back to a tool for this cell: its token, else its name."""
+    for key in ("token", "name"):
+        value = cell.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _parallel(direction: Any, axis: tuple[float, float, float]) -> bool:
+    if not isinstance(direction, (list, tuple)) or len(direction) != 3:
+        return False
+    try:
+        dot = sum(float(a) * b for a, b in zip(direction, axis))
+        norm = math.sqrt(sum(float(a) ** 2 for a in direction))
+    except (TypeError, ValueError):
+        return False
+    return norm > 0 and abs(abs(dot) / norm - 1.0) < 1e-3
+
+
+def pick_edge(
+    cells: list[dict[str, Any]] | None, axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+) -> dict[str, Any] | None:
+    """The straight edge parallel to `axis` that is longest; the lowest
+    index wins a tie. On the smoke block that is one of the four vertical
+    corner edges (40 mm), whichever units the lengths are reported in, and
+    never a 20 mm seam of a hole."""
+    candidates = [
+        cell for cell in cells or []
+        if cell.get("type") == "line"
+        and _parallel(cell.get("direction"), axis)
+        and isinstance(cell.get("length_mm"), (int, float))
+        and cell_ref(cell)
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda cell: (-round(float(cell["length_mm"]), 3), cell.get("index") or 0),
+    )
+
+
+def check_block_edges(text: str) -> str:
+    """The untouched block has 12 straight edges: 4 each of 100, 60 and 40 mm.
+    (The first live run of 0.4.0 reported them 1000 times too long.)"""
+    cells = cells_of(text)
+    assert cells is not None, "expected a list of edges under data.cells, actual: none found"
+    assert len(cells) == 12, f"expected 12 edges on the block, actual {len(cells)}"
+    lengths = [cell.get("length_mm") for cell in cells]
+    if not all(isinstance(length, (int, float)) for length in lengths):
+        return "12 edges (no length_mm in the listing; lengths not checked)"
+    got = sorted(round(float(length), 3) for length in lengths)
+    expected = sorted([BLOCK[2]] * 4 + [BLOCK[1]] * 4 + [BLOCK[0]] * 4)
+    assert all(abs(a - b) < 0.01 for a, b in zip(got, expected)), (
+        f"expected edge lengths 4 x {BLOCK[2]:g}, 4 x {BLOCK[1]:g} and 4 x {BLOCK[0]:g} mm, "
+        f"actual {sorted(set(got))} (a factor of 1000 is a unit error in the server)"
+    )
+    return "12 edges, lengths 40 / 60 / 100 mm OK"
+
+
+def _near(got: Any, expected: tuple[float, ...], tolerance: float) -> bool:
+    if not isinstance(got, (list, tuple)) or len(got) != len(expected):
+        return False
+    try:
+        return all(abs(float(a) - b) <= tolerance for a, b in zip(got, expected))
+    except (TypeError, ValueError):
+        return False
+
+
+def find_face(
+    cells: list[dict[str, Any]], kind: str, centroid: tuple[float, float, float],
+    area: float, tolerance: float = 0.1, area_tolerance: float = 0.5,
+) -> dict[str, Any] | None:
+    for cell in cells:
+        if (
+            cell.get("type") == kind
+            and _near(cell.get("centroid_mm"), centroid, tolerance)
+            and isinstance(cell.get("area_mm2"), (int, float))
+            and abs(float(cell["area_mm2"]) - area) <= area_tolerance
+        ):
+            return cell
+    return None
+
+
+def check_face_count(expected: int, why: str, tolerated: dict[int, str] | None = None):
+    """Exactly `expected` faces (computed from the features built so far)."""
+
+    def check(text: str) -> str:
+        cells = cells_of(text)
+        assert cells is not None, "expected a list of faces under data.cells, actual: none found"
+        if tolerated and len(cells) in tolerated:
+            return f"{len(cells)} faces ({tolerated[len(cells)]}; first principles say {expected})"
+        assert len(cells) == expected, f"expected {expected} faces ({why}), actual {len(cells)}"
+        return f"{len(cells)} faces OK"
+
+    return check
+
+
+def topology_timing_note(text: str) -> str:
+    """Where a face / edge listing spent its time, from the server's
+    'topology_timing' diagnostics entry (absent on older servers). Kept in
+    the row's note because long outputs are cut before their diagnostics."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return ""
+    diagnostics = document.get("diagnostics") if isinstance(document, dict) else None
+    entry = next(
+        (d for d in diagnostics or [] if isinstance(d, dict) and d.get("kind") == "topology_timing"),
+        None,
+    )
+    if entry is None:
+        return ""
+    parts = [
+        f"{key[:-3]} {entry[key]:g} ms"
+        for key in ("search_ms", "enumerate_ms", "describe_ms", "unit_check_ms", "orient_ms", "total_ms")
+        if isinstance(entry.get(key), (int, float))
+    ]
+    if entry.get("cached"):
+        parts.append("served from the cache")
+    unit = entry.get("length_unit")
+    if isinstance(unit, dict) and "verified" in unit:
+        parts.append(
+            f"length unit raw {unit.get('raw_unit')} "
+            + ("cross-checked" if unit.get("verified") else "NOT cross-checked")
+        )
+    return "timing: " + ", ".join(parts) if parts else ""
+
+
+def with_timing(check: Callable[[str], str | None]) -> Callable[[str], str]:
+    """`check`, with the listing's per-phase timing appended to its note."""
+
+    def checked(text: str) -> str:
+        note = check(text) or ""
+        return "; ".join(filter(None, [note, topology_timing_note(text)]))
+
+    return checked
+
+
+def check_final_solid(text: str) -> str:
+    """After the boolean: the face count, the boss faces and the hole radii.
+
+    New faces: the boss wall (cylinder, z 40..60, centroid on its axis at
+    z = 50, area 2 pi r h) and the boss top (disc at z = 60, area pi r^2).
+    The block's top face keeps its centroid on the Z axis within a few
+    microns (a disc is removed around the axis, a 0.86 mm2 corner sliver by
+    the fillet)."""
+    note = check_face_count(
+        FACES_AFTER_BOSS,
+        "block 6 + 4 holes x 2 + fillet 1 + boss wall and top 2",
+        tolerated={
+            FACES_AFTER_BOSS + 1: (
+                "one more than expected: CATIA kept the boss's bottom disc at z = 0 as "
+                "its own face instead of merging it into the block's bottom face"
+            )
+        },
+    )(text)
+    cells = cells_of(text) or []
+    if not any("centroid_mm" in cell and "area_mm2" in cell for cell in cells):
+        return note + " (no centroids / areas in the listing; faces not checked one by one)"
+    top_z = BLOCK[2] + BOSS_PROUD
+    wall_area = 2 * math.pi * BOSS_RADIUS * BOSS_PROUD
+    disc_area = math.pi * BOSS_RADIUS**2
+    wall = find_face(cells, "cylinder", (0.0, 0.0, BLOCK[2] + BOSS_PROUD / 2), wall_area)
+    assert wall is not None, (
+        f"expected a cylinder face of {wall_area:.1f} mm2 centred at (0, 0, "
+        f"{BLOCK[2] + BOSS_PROUD / 2:g}) (the boss above the block), actual: none; cylinders "
+        f"listed: {[(c.get('centroid_mm'), c.get('area_mm2')) for c in cells if c.get('type') == 'cylinder']}"
+    )
+    top = find_face(cells, "plane", (0.0, 0.0, top_z), disc_area)
+    assert top is not None, (
+        f"expected a plane face of {disc_area:.1f} mm2 at (0, 0, {top_z:g}) (the boss top), "
+        f"actual: none; highest face centroid z = "
+        f"{max((c.get('centroid_mm') or [0, 0, 0])[2] for c in cells):g}"
+    )
+    block_top_area = BLOCK[0] * BLOCK[1] - disc_area - (4.0 - math.pi) / 4.0 * FILLET_RADIUS**2
+    block_top = find_face(cells, "plane", (0.0, 0.0, BLOCK[2]), block_top_area, tolerance=0.05)
+    assert block_top is not None, (
+        f"expected the block's top face at z = {BLOCK[2]:g} with {block_top_area:.1f} mm2 "
+        "(6000 minus the boss disc and the fillet corner), actual: no such face"
+    )
+    notes = [note, "boss wall, boss top and block top found"]
+    # Radii (the first live run of 0.4.0 reported them 1000 times too large).
+    hole_area = 2 * math.pi * HOLE_RADIUS * HOLE_DEPTH
+    holes = [
+        cell for cell in cells
+        if cell.get("type") == "cylinder"
+        and isinstance(cell.get("area_mm2"), (int, float))
+        and abs(float(cell["area_mm2"]) - hole_area) <= 0.5
+    ]
+    assert len(holes) == 4, (
+        f"expected 4 hole walls of {hole_area:.1f} mm2 each, actual {len(holes)}"
+    )
+    measured = [(HOLE_RADIUS, cell.get("radius_mm")) for cell in holes]
+    measured.append((BOSS_RADIUS, wall.get("radius_mm")))
+    if all(isinstance(got, (int, float)) for _want, got in measured):
+        wrong = [(want, got) for want, got in measured if abs(float(got) - want) > 0.01]
+        assert not wrong, (
+            f"expected radius_mm {HOLE_RADIUS:g} on the holes and {BOSS_RADIUS:g} on the boss, "
+            f"actual {sorted({round(float(got), 3) for _want, got in measured})} "
+            "(a factor of 1000 is a unit error in the server)"
+        )
+        notes.append("radii 4 / 10 mm OK")
+    return ", ".join(notes)
 
 
 def feature_name(text: str, default: str) -> str:
@@ -824,22 +1179,33 @@ def feature_name(text: str, default: str) -> str:
     return match.group(1) if match else default
 
 
-def text_name_of(text: str, default: str = "Text.1") -> str:
-    """Name of the drawing text a catia_drawing_add_text result reports."""
+def text_name_of(text: str, default: str | None = "Text.1") -> str | None:
+    """Name of the drawing text a catia_drawing_add_text result reports:
+    data.name (R428 names a new text 'Text 1', with a space; V5 'Text.1'),
+    or data.text_name. Never assume the name: the first live run did, and
+    both follow-up steps failed with OBJECT_NOT_FOUND."""
     try:
-        named = find_key(payload_of(text), "text_name")
-        if isinstance(named, str) and named:
-            return named
+        data = payload_of(text)
+        if isinstance(data, dict):
+            for key in ("text_name", "name"):
+                named = data.get(key)
+                if isinstance(named, str) and named:
+                    return named
+            named = find_key(data, "text_name")
+            if isinstance(named, str) and named:
+                return named
     except ValueError:
         pass
-    match = re.search(r"\b(?:Text|Texte)\.\d+\b", text)
+    match = re.search(r"\b(?:Text|Texte)[ .]\d+\b", text)
     return match.group(0) if match else default
 
 
 def check_bbox(text: str) -> str:
     dims = find_key(payload_of(text), "dimensions")
     got = sorted([dims["length_x"], dims["length_y"], dims["length_z"]])
-    assert all(abs(a - b) < 0.01 for a, b in zip(got, sorted(BLOCK))), f"bbox {got}"
+    assert all(abs(a - b) < 0.01 for a, b in zip(got, sorted(BLOCK))), (
+        f"expected a bounding box of {sorted(BLOCK)} mm, actual {got}"
+    )
     return f"bbox {got} OK"
 
 
@@ -853,9 +1219,9 @@ def check_distance(expected: float):
             pass
         if got is None:
             match = re.search(r": ([-\d.]+) mm", text)
-            assert match, "no distance in the result"
+            assert match, f"expected a distance of {expected} mm, actual: no distance in the result"
             got = float(match.group(1))
-        assert abs(got - expected) < 0.01, f"distance {got} mm, expected {expected}"
+        assert abs(got - expected) < 0.01, f"expected a distance of {expected} mm, actual {got} mm"
         return f"distance {got} mm OK"
 
     return check
@@ -863,10 +1229,11 @@ def check_distance(expected: float):
 
 def check_faces(minimum: int):
     def check(text: str) -> str:
-        data = payload_of(text)
-        faces = data if isinstance(data, list) else find_key(data, "faces")
-        assert isinstance(faces, list), text[:200]
-        assert len(faces) >= minimum, f"{len(faces)} faces, expected at least {minimum}"
+        faces = cells_of(text)
+        assert faces is not None, (
+            f"expected at least {minimum} faces under data.cells, actual: no face list in the result"
+        )
+        assert len(faces) >= minimum, f"expected at least {minimum} faces, actual {len(faces)}"
         return f"{len(faces)} faces"
 
     return check
@@ -874,36 +1241,38 @@ def check_faces(minimum: int):
 
 def check_image(result: Any) -> str:
     images = _images_of(result)
-    assert images, "no image content in the result (expected the screenshot itself)"
+    assert images, "expected the screenshot as MCP image content, actual: no image in the result"
     image = images[0]
     mime = getattr(image, "mimeType", "") or ""
-    assert mime.startswith("image/"), f"content type {mime!r}"
+    assert mime.startswith("image/"), f"expected an image/* content type, actual {mime!r}"
     raw = base64.b64decode(image.data or "")
-    assert len(raw) > 1000, f"image only {len(raw)} bytes"
+    assert len(raw) > 1000, f"expected an image of more than 1000 bytes, actual {len(raw)} bytes"
     return f"{mime} {len(raw) // 1024} KB"
 
 
 def check_python_result(text: str) -> str:
     value = payload_of(text).get("result")
-    assert isinstance(value, str) and value, f"result {value!r}, expected the part name"
+    assert isinstance(value, str) and value, f"expected the part name as result, actual {value!r}"
     return "part().Name returned a name"
 
 
 def check_search_hits(text: str) -> str:
-    assert "AddNewPad" in text, "no hit mentions AddNewPad"
+    assert "AddNewPad" in text, "expected a hit mentioning AddNewPad, actual: none"
     return "AddNewPad found"
 
 
 def check_model_state(expected_volume: float | None):
     def check(text: str) -> str:
         state = payload_of(text)
-        assert isinstance(state, dict) and state, "empty model state"
+        assert isinstance(state, dict) and state, "expected a model state, actual: empty result"
         notes = [f"kind {state.get('kind')}"]
         if expected_volume is not None:
             volume = state.get("volume_mm3")
-            assert isinstance(volume, (int, float)), f"volume_mm3 unavailable: {volume!r}"
+            assert isinstance(volume, (int, float)), (
+                f"expected volume_mm3 = {expected_volume}, actual {volume!r}"
+            )
             assert abs(volume / expected_volume - 1) < 0.01, (
-                f"volume {volume} mm3, expected {expected_volume}"
+                f"expected a volume of {expected_volume} mm3, actual {volume} mm3"
             )
             notes.append(f"volume {volume:.1f} mm3 OK")
         if state.get("fingerprint"):
@@ -915,7 +1284,7 @@ def check_model_state(expected_volume: float | None):
 
 def check_mentions(needle: str):
     def check(text: str) -> str:
-        assert needle in text, f"the result does not mention {needle}"
+        assert needle in text, f"expected the result to mention {needle}, actual: it does not"
         return f"{needle} found"
 
     return check
@@ -924,9 +1293,14 @@ def check_mentions(needle: str):
 def check_batch(text: str) -> str:
     data = payload_of(text)
     steps = find_key(data, "steps") or find_key(data, "results")
-    assert isinstance(steps, list) and steps, "no per-step results in the batch result"
+    assert isinstance(steps, list) and steps, (
+        "expected per-step results in the batch result, actual: none"
+    )
     failed = [s for s in steps if isinstance(s, dict) and s.get("ok") is False]
-    assert not failed, f"{len(failed)} of {len(steps)} batch steps failed: {str(failed)[:300]}"
+    assert not failed, (
+        f"expected all {len(steps)} batch steps to succeed, actual {len(failed)} failed: "
+        + "; ".join(f"step {s.get('index')} {s.get('tool')}: {s.get('code')}" for s in failed)[:300]
+    )
     return f"{len(steps)} steps ok"
 
 
@@ -934,7 +1308,9 @@ def check_not_blocked(text: str) -> str:
     state = payload_of(text)
     if state.get("supported") is False:
         return "UI state is not supported on this OS"
-    assert not state.get("blocked"), "catia_get_ui_state reports a blocking dialog"
+    assert not state.get("blocked"), (
+        "expected no blocking dialog, actual: catia_get_ui_state reports one"
+    )
     return f"{len(state.get('dialogs') or [])} dialog(s), not blocked"
 
 
@@ -991,6 +1367,182 @@ def sketch_circle(run: Runner, plane: str, circle: tuple[float, float, float], d
     run.call("catia_create_sketch", {"plane": plane})
     run.call("catia_sketch_circle", {"cx": circle[0], "cy": circle[1], "radius": circle[2]})
     run.call("catia_close_sketch")
+
+
+def fillet_steps(run: Runner, stale_ref: str | None) -> None:
+    """One deliberate stale-token refusal, then a fillet on a CURRENT token.
+
+    `stale_ref` is an edge token listed before the pocket and the pattern
+    changed the solid. Passing it must be refused with STALE_TOPOLOGY_TOKEN
+    and change nothing (confirmed live on R428 SP6, 2026-11-10). The real
+    fillet lists the edges again and rounds one vertical corner edge of the
+    block: all four are 40 mm long and equivalent, so the volume removed is
+    (1 - pi/4) r^2 x 40 whichever one the listing puts first."""
+    if stale_ref and stale_ref.startswith("edge:"):
+        run.call(
+            "catia_fillet",
+            {"radius": FILLET_RADIUS, "edge_name": stale_ref},
+            expect_code="STALE_TOPOLOGY_TOKEN",
+        )
+    else:
+        run.skip(
+            "catia_fillet",
+            "stale-token refusal not tested: the first catia_list_edges gave no edge token",
+        )
+    ok, edges_text = run.call("catia_list_edges")
+    edge = pick_edge(cells_of(edges_text)) if ok else None
+    if edge is None:
+        run.fail(
+            "catia_fillet",
+            "expected a straight edge parallel to Z in a fresh catia_list_edges (a corner "
+            "edge of the block), actual: " + ("none listed" if ok else "the listing failed"),
+        )
+        return
+    run.call(
+        "catia_fillet",
+        {"radius": FILLET_RADIUS, "edge_name": cell_ref(edge)},
+        check=check_volume_delta(FILLET_VOLUME, "radius 2 on one 40 mm corner edge"),
+    )
+
+
+def boss_steps(run: Runner, draw_args: Any) -> None:
+    """A second body that really protrudes, added to the main body.
+
+    The first live run drew the boss on the zx plane and padded it 10 mm:
+    it lay entirely inside the block and the boolean rightly answered
+    FEATURE_NO_EFFECT. This boss is a circle of radius 10 on the xy plane at
+    the origin, padded 60 mm like the block's own pad (z 0..60): 20 mm stand
+    proud of the 40 mm block, clear of the four holes."""
+    run.call("catia_add_body", {"name": "Boss"})
+    sketch_circle(run, "xy", (0.0, 0.0, BOSS_RADIUS), draw_args)
+    run.call(
+        "catia_pad",
+        {"height": BOSS_HEIGHT},
+        check=check_volume_delta(
+            math.pi * BOSS_RADIUS**2 * BOSS_HEIGHT, "the whole boss, alone in its body"
+        ),
+    )
+    run.call("catia_set_active_body")
+    run.call(
+        "catia_boolean",
+        {"operation": "add", "body_name": "Boss"},
+        check=check_volume_delta(
+            BOSS_ADDED_VOLUME, "pi x 10^2 x the 20 mm of the boss above the block"
+        ),
+    )
+    # Topology must stay reachable when the last feature is a boolean.
+    run.call("catia_list_faces", check=with_timing(check_final_solid))
+
+
+def drawing_text_steps(run: Runner) -> None:
+    """Add a text, frame one word of it, edit it: every later step uses the
+    name the add step RETURNED (data.name)."""
+    ok, text_result = run.call(
+        "catia_drawing_add_text", {"text": "MCP smoke test", "x": 20, "y": 20}
+    )
+    name = text_name_of(text_result, default=None) if ok else None
+    if name is None:
+        for tool in ("catia_drawing_format_text", "catia_drawing_edit_text"):
+            run.fail(
+                tool,
+                "expected catia_drawing_add_text to return the new text's name in "
+                "data.name, actual: " + ("no name in its result" if ok else "it failed"),
+            )
+        return
+    # Substring formatting: frame the word "smoke" only. Positions are
+    # 1-based in CATIA; a frame on "P sm" or "moke " is the off-by-one.
+    run.call(
+        "catia_drawing_format_text",
+        {"text_name": name, "substring": "smoke", "frame": "rectangle"},
+        skip_codes=ARGUMENT_SKIP,
+        eyes="only the word 'smoke' of the text 'MCP smoke test' has a frame",
+    )
+    # Editing the content must keep that frame (assigning Text wipes
+    # substring properties unless the tool re-applies them).
+    run.call(
+        "catia_drawing_edit_text",
+        {"text_name": name, "text": "MCP smoke test 2"},
+        skip_codes=ARGUMENT_SKIP,
+        eyes="the text now reads 'MCP smoke test 2' and 'smoke' still has its frame",
+    )
+
+
+def undo_verified(key: str, feature: str):
+    """A note when catia_undo / catia_redo proved its own effect by the
+    model fingerprint (confirmed live on R428 SP6); None leaves it to eyes."""
+
+    def proof(text: str) -> str | None:
+        data = payload_of(text)
+        if not isinstance(data, dict) or data.get("verified") is not True:
+            return None
+        if data.get("changed") is not True:
+            return None
+        listed = data.get(key)
+        if not isinstance(listed, list) or not any(feature in str(item) for item in listed):
+            return None
+        return f"verified by fingerprint: {key} names {feature}"
+
+    return proof
+
+
+def check_listed(name: str, present: bool):
+    def check(text: str) -> str:
+        found = name in text
+        assert found == present, (
+            f"expected {name} to be {'listed' if present else 'gone'}, actual: "
+            f"{'listed' if found else 'not listed'}"
+        )
+        return f"{name} {'listed' if present else 'gone'}"
+
+    return check
+
+
+# ── EYES rows: ask the operator ──
+
+_ANSWER_CHARS = re.compile(r"[^A-Za-z0-9 ,.'()/+-]")
+
+
+def ask_eyes(rows: list[dict[str, Any]], ask: Callable[[str], str] = input) -> dict[str, Any]:
+    """Ask about every EYES row and record the answer in the row.
+
+    y / yes turns the row into PASS, n / no (optionally followed by what was
+    seen instead) into FAIL, Enter leaves it EYES. Anything else is kept as
+    the operator's remark and the row stays EYES for the developer to read."""
+    eyes = [row for row in rows if row.get("status") == "EYES"]
+    summary = {"asked": bool(eyes), "rows": len(eyes), "confirmed": 0, "rejected": 0, "unanswered": 0}
+    if not eyes:
+        return summary
+    print()
+    print("Look at CATIA. For each line answer y (yes, that is what I see), n (no; you may")
+    print("add what you see instead, e.g. 'n frame is on moke'), or Enter to skip.")
+    for number, row in enumerate(eyes, 1):
+        prompt = row.get("eyes") or row.get("note") or ""
+        try:
+            raw = ask(f"  {number}/{len(eyes)} {row['tool']}: {prompt}? ")
+        except (EOFError, KeyboardInterrupt):
+            summary["unanswered"] += len(eyes) - number + 1
+            break
+        answer = _ANSWER_CHARS.sub("", raw or "").strip()[:120]
+        word, _, remark = answer.partition(" ")
+        if word.lower() in ("y", "yes"):
+            row["status"], row["ok"] = "PASS", True
+            row["operator"] = {"answer": "yes", "remark": remark.strip()}
+            row["note"] = f"operator confirmed: {prompt}"
+            summary["confirmed"] += 1
+        elif word.lower() in ("n", "no"):
+            row["status"], row["ok"] = "FAIL", False
+            row["operator"] = {"answer": "no", "remark": remark.strip()}
+            row["note"] = f"expected: {prompt}; operator saw: {remark.strip() or 'something else'}"
+            summary["rejected"] += 1
+        else:
+            row["operator"] = {"answer": "unanswered", "remark": answer}
+            summary["unanswered"] += 1
+    return summary
+
+
+def can_ask(no_ask: bool, mock: bool) -> bool:
+    stdin = sys.stdin
+    return not no_ask and not mock and stdin is not None and stdin.isatty()
 
 
 MOCK_PLATFORM_NOTE = (
@@ -1084,6 +1636,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="in-process run against the offline fake session (tests this script, not CATIA)",
     )
+    parser.add_argument(
+        "--no-ask",
+        action="store_true",
+        help="do not ask about the EYES rows at the end (they stay EYES in the report)",
+    )
     args = parser.parse_args(argv)
     report_path = os.path.abspath(args.report)
     draw_args = None
@@ -1103,6 +1660,11 @@ def main(argv: list[str] | None = None) -> int:
         loop.stop()
         return 2
     run = Runner(backend, loop)
+    try:
+        server = loop.run(backend.server_info(), timeout=15)
+    except Exception as e:  # noqa: BLE001 -- the header is best effort
+        server = {"health_error": type(e).__name__}
+    print(f"Server: version {server.get('version', '?')}, commit {server.get('commit') or 'unknown'}")
     stamp = time.strftime("%Y%m%d_%H%M%S")
     connect_text = ""
     is_3dx = False
@@ -1156,8 +1718,14 @@ def main(argv: list[str] | None = None) -> int:
         run.call("catia_get_model_state", check=check_model_state(volume))
         run.call("catia_get_inertia", check=check_volume)
         run.call("catia_get_bounding_box", check=check_bbox)
-        run.call("catia_list_faces")
-        run.call("catia_list_edges")
+        run.call(
+            "catia_list_faces",
+            check=with_timing(check_face_count(FACES_BLOCK, "a block has 6 faces")),
+        )
+        _, first_edges = run.call("catia_list_edges", check=with_timing(check_block_edges))
+        # Kept for the deliberate stale-token step after the solid changed.
+        first_cells = cells_of(first_edges) or []
+        stale_ref = cell_ref(first_cells[0]) if first_cells else None
         run.call("catia_measure_element", {"element": "Face.1"})
         run.call("catia_measure_distance", {"element1": "Face.1", "element2": "Face.2"})
 
@@ -1180,22 +1748,20 @@ def main(argv: list[str] | None = None) -> int:
             run.call("catia_create_sketch", {"plane": "xy"})
             run.call("catia_sketch_circle", {"cx": 20, "cy": 0, "radius": 4})
             run.call("catia_close_sketch")
-        _, pocket_text = run.call("catia_pocket", {"depth": 20}, check=check_removed)
+        _, pocket_text = run.call("catia_pocket", {"depth": HOLE_DEPTH}, check=check_removed)
         pocket = feature_name(pocket_text, "Pocket.1")
-        run.call("catia_circ_pattern", {"count": 4, "feature_name": pocket})
-        run.call("catia_fillet", {"radius": 2, "edge_name": "Edge.1"})
+        hole_volume = math.pi * HOLE_RADIUS**2 * HOLE_DEPTH
+        run.call(
+            "catia_circ_pattern",
+            {"count": 4, "feature_name": pocket},
+            check=check_volume_delta(-3 * hole_volume, "three more holes"),
+        )
+        fillet_steps(run, stale_ref)
         run.call("catia_list_features")
 
         # Bodies and booleans. The boss profile goes through catia_sketch_draw
         # (several entities in one call) when the server has it.
-        run.call("catia_add_body", {"name": "Boss"})
-        sketch_circle(run, "zx", (30.0, 20.0, 5.0), draw_args)
-        run.call("catia_pad", {"height": 10})
-        run.call("catia_set_active_body")
-        run.call("catia_boolean", {"operation": "add", "body_name": "Boss"})
-        # Topology must stay reachable when the last feature is a boolean
-        # (block 6 + 4 blind pockets x 2 + fillet 1 = 15 faces).
-        run.call("catia_list_faces", check=check_faces(15))
+        boss_steps(run, draw_args)
         run.call("catia_measure_element", {"element": "Face.1"})
 
         # GSD.
@@ -1241,12 +1807,28 @@ def main(argv: list[str] | None = None) -> int:
         # The first search decompiles the installation's CHM; allow it time.
         run.call("catia_api_search", {"query": "AddNewPad"}, check=check_search_hits)
 
-        # Undo / redo on a throw-away feature. CATIA's Undo is not verified by
-        # the tool, so a human confirms the effect.
-        run.call("catia_gsd_point", {"x": 0, "y": 0, "z": 90, "name": "UndoProbe"})
-        run.call("catia_undo", eyes="point UndoProbe disappeared from the tree")
-        run.call("catia_gsd_list_elements")
-        run.call("catia_redo", eyes="point UndoProbe is back in the tree")
+        # Undo / redo on a throw-away feature. The tools verify themselves by
+        # the model fingerprint (confirmed live on R428 SP6: features_removed /
+        # features_added name the point); a human looks only when a result
+        # carries no such proof.
+        probe_ok, _ = run.call("catia_gsd_point", {"x": 0, "y": 0, "z": 90, "name": "UndoProbe"})
+        if probe_ok:
+            run.call(
+                "catia_undo",
+                eyes="point UndoProbe disappeared from the tree",
+                verified_by=undo_verified("features_removed", "UndoProbe"),
+            )
+            run.call("catia_gsd_list_elements", check=check_listed("UndoProbe", False))
+            run.call(
+                "catia_redo",
+                eyes="point UndoProbe is back in the tree",
+                verified_by=undo_verified("features_added", "UndoProbe"),
+            )
+            run.call("catia_gsd_list_elements", check=check_listed("UndoProbe", True))
+        else:
+            for tool in ("catia_undo", "catia_redo"):
+                run.fail(tool, "expected the throw-away point UndoProbe to undo, actual: "
+                               "it could not be created")
 
         if args.drawing:
             part_title = None
@@ -1268,25 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if view_ok:
                 run.call("catia_drawing_projection_view", {"direction": "right"})
-            _, text_result = run.call(
-                "catia_drawing_add_text", {"text": "MCP smoke test", "x": 20, "y": 20}
-            )
-            # Substring formatting: frame the word "smoke" only. Positions are
-            # 1-based in CATIA; a frame on "P sm" or "moke " is the off-by-one.
-            run.call(
-                "catia_drawing_format_text",
-                {"text_name": text_name_of(text_result), "substring": "smoke", "frame": "rectangle"},
-                skip_codes=ARGUMENT_SKIP,
-                eyes="only the word 'smoke' of the text 'MCP smoke test' has a frame",
-            )
-            # Editing the content must keep that frame (assigning Text wipes
-            # substring properties unless the tool re-applies them).
-            run.call(
-                "catia_drawing_edit_text",
-                {"text_name": text_name_of(text_result), "text": "MCP smoke test 2"},
-                skip_codes=ARGUMENT_SKIP,
-                eyes="the text now reads 'MCP smoke test 2' and 'smoke' still has its frame",
-            )
+            drawing_text_steps(run)
             run.call("catia_drawing_list_views")
             run.call("catia_drawing_read")
 
@@ -1306,8 +1870,18 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as e:  # noqa: BLE001
             print(f"(closing the {backend.mode} backend failed: {e})")
         loop.stop()
+        eyes_summary: dict[str, Any] = {"asked": False}
+        if can_ask(args.no_ask, args.mock):
+            eyes_summary = ask_eyes(run.rows)
         failed = [r for r in run.rows if r["status"] == "FAIL"]
         report = {
+            "script": {
+                "name": "live_smoke_test",
+                "version": SCRIPT_VERSION,
+                "date": time.strftime("%Y-%m-%d"),
+            },
+            "server": server,
+            "eyes": eyes_summary,
             "platform": platform,
             "mode": backend.mode,
             "url": args.url,
@@ -1332,7 +1906,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{report['failed']} failed."
         )
         if report["needs_eyes"]:
-            print("EYES rows: look at CATIA and note what you saw (see 'note' in the report).")
+            print("EYES rows left unanswered: look at CATIA and tell the developer what you saw.")
         print(f"JSON report written to: {report_path}")
         if args.no_scrub:
             print("NOT scrubbed (--no-scrub): the report may name users, titles and ids.")

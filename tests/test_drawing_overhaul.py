@@ -35,6 +35,7 @@ from catia_mcp.tools.drawing_read import DrawingReadTools
 from tests.fakes import App3DX, Coll, PLMObject, Selection, SystemService, make_part
 from tests.fakes_drawing import (
     FAKE_TEXT_PROPERTIES,
+    FakeTypeLib,
     StubText,
     Tables,
     Texts,
@@ -317,7 +318,7 @@ def test_edit_text_frame_follows_the_number_when_the_sentence_changes():
 
 
 def test_edit_text_restores_the_whole_text_frame_of_a_flag():
-    flag = WipingText("Text.9", "5")
+    flag = WipingText("Text.9", "5", wipe_frame_type=True)  # a content write that drops it
     flag.FrameType = DIAMOND
     front = make_view("Front View", texts=[flag])
     tools, *_ = setup(front)
@@ -463,7 +464,7 @@ def test_link_attribute_keeps_the_cell_formatting():
     reference = PLMObject(V_Name="100200 BRACKET", V_PartNumber="1234567")
     table = WipingTable("TitleBlock")
     table.SetCellString(2, 2, "XXXXXXX")
-    cell = table.GetCellObject(2, 2).style(1, 7, font="DS ISO 1 (OpenType)", size=5.0)
+    cell = table.GetCellObject(2, 2).style(1, 7, font="DS ISO 1 (OpenType)", size=5.0, bold=1)
     tools, conn, _, _ = setup(background=make_view("View.2", tables=[table]))
     root = SimpleNamespace(Name="root", ReferenceRootOccurrenceOf=lambda: reference)
     conn.app.open_editor(
@@ -474,7 +475,7 @@ def test_link_attribute_keeps_the_cell_formatting():
     data = ok(tools.execute("catia_drawing_link_attribute", {"attribute": "V_PartNumber", "row": 2, "column": 2}))
     assert cell.links == [(0, 0, reference, "VPMReference", "V_PartNumber")]
     assert data["shown"] == "1234567" and data["content"]["wiped_by_catia"] is True
-    assert all(cell.at(i) == {"font": "DS ISO 1 (OpenType)", "size": 5.0} for i in range(1, 8))
+    assert all(cell.at(i) == {"font": "DS ISO 1 (OpenType)", "size": 5.0, "bold": 1} for i in range(1, 8))
 
 
 # ── dimension texts: omitted parts are preserved ──
@@ -595,13 +596,15 @@ def test_format_text_on_a_table_cell_and_raw_properties():
 
 
 def test_format_text_without_enum_values_or_setters_is_unsupported_and_wrong_effect_is_typed():
-    nameless = WipingText("Text.1", "ABC", typelib=None)
+    # A type library without catBold: the property cannot be named there.
+    nameless = WipingText("Text.1", "ABC", typelib=FakeTypeLib({"CatTextProperty": {"catItalic": 42}}))
     tools, *_ = setup(background=make_view("View.2", texts=[nameless, StubText("Text.2", "ABC")]))
     with pytest.raises(UnsupportedCapability, match="CatTextProperty"):
         tools.execute("catia_drawing_format_text", {"text_index": 1, "whole_text": True, "bold": True})
     with pytest.raises(UnsupportedCapability):
         tools.execute("catia_drawing_format_text", {"text_index": 2, "whole_text": True, "bold": True})
     assert nameless.calls == []
+    drawing_text.reset_cache()  # one CATIA has one type library: forget the partial one
 
     class Deaf(WipingText):
         def SetParameterOnSubString(self, param, start, length, value):
@@ -652,7 +655,8 @@ def test_add_text_validates_first_and_removes_the_text_when_styling_fails():
             tools.execute("catia_drawing_add_text", {"x": 0, "y": 0, **bad})
     assert front.Texts.Count == 0
 
-    front.Texts.text_options = {"typelib": None}  # no enum values: 'bold' cannot be named
+    # an enum without catBold: 'bold' cannot be named
+    front.Texts.text_options = {"typelib": FakeTypeLib({"CatTextProperty": {"catItalic": 42}})}
     with pytest.raises(UnsupportedCapability) as error:
         tools.execute("catia_drawing_add_text", {"text": "AB", "x": 0, "y": 0, "format": {"bold": True}})
     assert error.value.modified is False and "removed again" in str(error.value)
@@ -692,7 +696,7 @@ def test_add_flag_frames_only_the_intended_characters():
 
 def test_add_flag_range_frame_that_cannot_be_applied_is_rolled_back():
     front = make_view("Front View")
-    front.Texts.text_options = {"typelib": None}
+    front.Texts.text_options = {"typelib": FakeTypeLib({"CatTextProperty": {"catBold": 41}})}  # no catBorder
     _, conn, _, editor = setup(front)
     with pytest.raises(UnsupportedCapability) as error:
         DrawingAnnotateTools(conn).execute("catia_drawing_add_flag", {

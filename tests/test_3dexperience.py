@@ -641,7 +641,7 @@ def test_hole_removing_nothing_either_way_is_feature_no_effect():
     result = run(call(server, "catia_hole", {"diameter": 8, "depth": 20}))
     assert result.isError
     assert result.structuredContent["code"] == "FEATURE_NO_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True
     assert holes[0].reverse_calls == 1  # one reversal tried, no more
     assert "Hole.1" in result.structuredContent["message"]
 
@@ -664,7 +664,7 @@ def test_hole_depth_that_does_not_take_is_wrong_geometry_effect():
     part.ShapeFactory.AddNewHoleFromSketch = stuck
     result = run(call(server, "catia_hole", {"diameter": 8, "depth": 20}))
     assert result.structuredContent["code"] == "WRONG_GEOMETRY_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True
 
 
 def test_hole_with_a_non_positive_depth_is_refused_untouched():
@@ -801,7 +801,7 @@ def test_pocket_removing_nothing_in_an_explicit_direction_is_feature_no_effect(p
                       {"depth": 20, "direction": "reverse"}))
     assert result.isError
     assert result.structuredContent["code"] == "FEATURE_NO_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True
     assert pockets[0].updates == [1]
     message = result.structuredContent["message"]
     assert "Pocket.1" in message and "in the requested direction" in message
@@ -814,7 +814,7 @@ def test_pocket_removing_nothing_either_way_is_feature_no_effect(platform):
     result = run(call(_measured_server(part, volume, platform), "catia_pocket", {"depth": 20}))
     assert result.isError
     assert result.structuredContent["code"] == "FEATURE_NO_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True
     assert pockets[0].updates == [0, 1, 0]  # one flip tried, then the requested side restored
     message = result.structuredContent["message"]
     assert "Pocket.1" in message and "in either direction" in message
@@ -877,7 +877,7 @@ def test_sweep_changing_no_material_is_feature_no_effect(platform, tool, feature
     result = run(call(_measured_server(part, volume, platform), tool, _SWEEP_ARGS))
     assert result.isError
     assert result.structuredContent["code"] == "FEATURE_NO_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True
     assert created == [(feature, "Profile", "Spine")]
     message = result.structuredContent["message"]
     assert f"'{feature}'" in message and effect in message and "240000.0" in message

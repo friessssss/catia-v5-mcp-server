@@ -23,7 +23,9 @@ def operation_result(
     call starts and stamps it (with timing) on the way out."""
     if modified is None:
         actions = ["Inspect the CATIA model before retrying; model changes were not verified"]
-    elif not ok and modified:
+    elif not ok and modified and not next_actions:
+        # A tool that names its own way out (catia_delete_feature for a
+        # feature left in the tree) is not contradicted by a generic line.
         actions = ["Inspect partial model changes; recovery is manual"]
     else:
         actions = []

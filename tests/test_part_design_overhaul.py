@@ -110,7 +110,10 @@ def test_face_features_without_effect_fail_typed(rig, tool, method, args, key, e
     _factory(rig, method, "Feature.1", 0.0)
     with pytest.raises(CATIAToolError) as info:
         rig.call(tool, _face_args(rig, args, key))
-    assert info.value.code == "FEATURE_NO_EFFECT" and info.value.modified is None
+    # The feature is in the tree: the model changed (live on R428 SP6, 2026-11-10).
+    assert info.value.code == "FEATURE_NO_EFFECT" and info.value.modified is True
+    assert info.value.data["feature_created"] is True
+    assert info.value.data["next_actions"] == ["catia_delete_feature"]
     assert "Feature.1" in str(info.value) and "catia_delete_feature" in str(info.value)
     assert info.value.data["effects"]["volume_delta_mm3"] == 0.0
     assert topology.current_generation(rig.conn, rig.part) == 2  # the feature exists
@@ -378,7 +381,7 @@ def test_pad_limit_validation_and_rejection(rig):
     created = _factory(rig, "AddNewPad", "Pad.2", 1000.0)  # no FirstLimit at all
     with pytest.raises(CATIAToolError) as info:
         rig.call("catia_pad", {"limit_type": "up_to_next"})
-    assert info.value.code == "WRONG_GEOMETRY_EFFECT" and info.value.modified is None
+    assert info.value.code == "WRONG_GEOMETRY_EFFECT" and info.value.modified is True
     assert "catia_delete_feature" in str(info.value) and created
 
 

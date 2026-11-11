@@ -1,14 +1,29 @@
 """Safe text layer for DrawingText objects (texts and table cells).
 
-Why this module exists (live finding on CATIA 3DEXPERIENCE R428, reported
-by a field user and kept outside the repository):
+What CATIA 3DEXPERIENCE does to text formatting, CONFIRMED LIVE on R428 SP6
+(2026-11-10, probe kept outside the repository):
 
-  1. Assigning ``DrawingText.Text`` WIPES every substring property of the
-     text (frames, colours, bold, ...).
+  1. Assigning ``DrawingText.Text`` (same or different content) WIPES every
+     per-character property (bold, italic, overline, strikethrough,
+     superscript, border, character ratio / spacing / kerning, a substring
+     font size, ...). Whole-text attributes survive: FrameType,
+     AnchorPosition, Angle, x, y, the whole-text font name and size.
   2. ``SetParameterOnSubString`` / ``GetParameterOnSubString`` positions are
-     1-BASED: the first character is 1, not 0. ``(0, 0)`` is the whole-text
-     form. A frame applied with a 0-based start lands one character early
-     (the "misplaced diamond").
+     1-BASED: the first character is 1. A start of 0 with ANY count
+     addresses the WHOLE text. Reading one position past the end returns the
+     LAST character's value instead of failing, and writing there does
+     nothing and raises nothing: this module therefore only ever reads and
+     writes positions 1..len, and (0, 0) for the whole text.
+  3. A line break is one position (the text string holds it as a newline).
+  4. Not every CatTextProperty is a passive per-character value:
+     catParagraph is an ACTION (setting it on a substring inserted a line
+     break into the text and shifted every later position), catPlain does
+     not read back, catAlignment applies to the whole paragraph, catFontName
+     is an integer index and catFontSize is the size in 1/1000 mm (3500 for
+     3.5 mm). None of these is snapshotted or replayed per character: line
+     breaks are content, fonts go through Get/SetFontName and Get/SetFontSize
+     (millimetres), the alignment is handled once for the whole text.
+  5. Underline / overline and subscript / superscript are mutually exclusive.
 
 Every text mutation of the drafting tools goes through this module:
 
@@ -16,20 +31,18 @@ Every text mutation of the drafting tools goes through this module:
     set_text_preserving(text, new, mapping)    write the content, replay the runs
     apply_format(text, start, length, props)   1-based range (or whole_text=True)
 
-CatTextProperty values are NOT hard-coded. They are read from the type
-library of the running CATIA (``introspect.find_enum``) and matched by
-member NAME (catBold, catItalic, catUnderline, catStrikeThru, catOverline,
-catSuperscript, catSubscript, catBorder, catColor; the names follow the V5
-Drafting automation reference and are UNVERIFIED on R428 until a live run
-confirms them). ``CATIA_MCP_CATTEXTPROPERTY`` (JSON object or
-"catBold=1,catItalic=2") overrides the table. Without either, formatting is
-still PRESERVED across a content change, because a replay only needs to copy
-each numeric property back, not to know its name; naming a property
-(apply_format bold=...) is then refused with UNSUPPORTED_CAPABILITY.
+CatTextProperty values are read from the type library of the running CATIA
+(``introspect.find_enum``) and matched by member NAME. When the type library
+cannot be read, R428_TEXT_PROPERTIES (the values of the R428 SP6 type
+library) are used. ``CATIA_MCP_CATTEXTPROPERTY`` (JSON object or
+"catBold=1,catItalic=2") adds to or corrects either.
 
-Nothing here was run against live CATIA. Every COM member is feature-detected
-and every write is read back; a missing member is a typed
-UNSUPPORTED_CAPABILITY, never a silent success.
+Still UNVERIFIED live: the colour encoding (catColor read 255 for black and
+a write of 1 read back 255; packed RGBA with the alpha in the low byte fits
+but is not established), SetFontName / SetFontSize on a SUBSTRING with real
+values, characters outside the Basic Multilingual Plane, table cells. Every
+write is read back and a mismatch is reported, never hidden; a missing
+member is a typed UNSUPPORTED_CAPABILITY.
 """
 
 from __future__ import annotations
@@ -53,7 +66,7 @@ PROPERTY_MEMBERS: dict[str, tuple[str, ...]] = {
     "bold": ("catBold",),
     "italic": ("catItalic",),
     "underline": ("catUnderline",),
-    "strikethrough": ("catStrikeThru", "catStrikeThrough"),
+    "strikethrough": ("catStrikethrough", "catStrikeThru"),
     "overline": ("catOverline",),
     "superscript": ("catSuperscript",),
     "subscript": ("catSubscript",),
@@ -71,10 +84,37 @@ ENV_OVERRIDE = "CATIA_MCP_CATTEXTPROPERTY"
 
 SOURCE_TYPELIB = "type_library"
 SOURCE_ENV = "environment"
-SOURCE_SCAN = "numeric_scan"
+SOURCE_DEFAULT = "r428_confirmed_default"
 
-# Without a named table, replay copies these raw CatTextProperty ids back.
-SCAN_IDS = range(32)
+# CatTextProperty as the R428 SP6 type library gives it (confirmed live,
+# 2026-11-10). Used only when the type library of the running CATIA cannot
+# be read; the live type library always wins.
+R428_TEXT_PROPERTIES: dict[str, int] = {
+    "catBold": 0, "catItalic": 1, "catUnderline": 2, "catOverline": 3, "catStrikethrough": 4,
+    "catSubscript": 5, "catSuperscript": 6, "catFontSize": 7, "catParagraph": 8, "catPlain": 9,
+    "catColor": 10, "catFontName": 11, "catBorder": 12, "catAlignment": 13, "catCharRatio": 14,
+    "catCharSpacing": 15, "catKerning": 16,
+}
+# Members (lower case) that are passive per-character values: the ONLY ones
+# snapshotted per character and replayed after a content write. A member this
+# list does not know (a later release) is never replayed blindly: catParagraph
+# showed that writing a "property" can change the text itself.
+REPLAYABLE = frozenset({
+    "catbold", "catitalic", "catunderline", "catoverline", "catstrikethrough", "catstrikethru",
+    "catsubscript", "catsuperscript", "catcolor", "catborder", "catcharratio", "catcharspacing",
+    "catkerning",
+})
+PARAGRAPH, PLAIN, ALIGNMENT = "catparagraph", "catplain", "catalignment"
+FONT_MEMBERS = {"catfontname": "font_name", "catfontsize": "font_size"}
+SPECIAL = frozenset({PARAGRAPH, PLAIN, ALIGNMENT, *FONT_MEMBERS})
+# Setting one clears the other (confirmed live on R428 SP6).
+EXCLUSIVE_PAIRS = (("underline", "overline"), ("subscript", "superscript"))
+# catFontSize through Get/SetParameterOnSubString: 1/1000 mm.
+FONT_SIZE_UNITS_PER_MM = 1000
+# Per-character values that are the default, not formatting (lower-case key).
+NON_ZERO_DEFAULTS: dict[str, int] = {"catcharratio": 100}
+# GetParameterOnSubString(catAlignment, 0, 0) on a text of mixed alignment.
+MIXED_ALIGNMENT = -1
 
 MAPPINGS = ("prefix", "proportional", "match", "explicit")
 # Cap of a READ (one COM round trip per character and property).
@@ -88,8 +128,9 @@ WRITE_MAX_CHARS = 4000
 NOT_INHERITED = ("frame",)
 
 # Whole-text attributes snapshotted around a content write and put back when
-# the write changed them. FrameType is field-proven on R428 SP6; the others
-# are V5 DrawingText properties, unverified there (guarded reads).
+# the write changed them. Confirmed live on R428 SP6 (2026-11-10): FrameType,
+# AnchorPosition and Angle survive a content write. READING WrappingWidth
+# raises there for a text without wrapping, so every read is guarded.
 WHOLE_ATTRS = ("FrameType", "AnchorPosition", "Angle", "WrappingWidth")
 
 # CatTextAnchorPosition as documented for V5 Drafting automation. Used only
@@ -116,18 +157,18 @@ _MISSING = object()
 class PropertyTable:
     """Property key -> CatTextProperty value, and where the values came from."""
 
+    # Replayable per-character properties only (see REPLAYABLE).
     ids: dict[str, int]
     source: str
+    # Every member of the enum, as the installation names it.
     members: dict[str, int] = field(default_factory=dict)
-    # Keys ('param_N') that come from the numeric scan, not from a name.
-    scanned: frozenset[str] = frozenset()
-
-    @property
-    def named(self) -> bool:
-        return self.source != SOURCE_SCAN
+    # Lower-case member -> value of the members handled apart (SPECIAL).
+    special: dict[str, int] = field(default_factory=dict)
+    # Members this module does not know: reported, never replayed.
+    unknown: dict[str, int] = field(default_factory=dict)
 
     def describe(self) -> dict[str, Any]:
-        return {"source": self.source, "members": dict(self.members)}
+        return {"source": self.source, "members": dict(self.members), "not_replayed": dict(self.unknown)}
 
 
 def _friendly(member: str) -> str:
@@ -140,9 +181,20 @@ def _friendly(member: str) -> str:
 
 def _table_from_members(members: dict[str, int], source: str) -> PropertyTable:
     ids: dict[str, int] = {}
+    special: dict[str, int] = {}
+    unknown: dict[str, int] = {}
     for member, value in members.items():
-        ids.setdefault(_friendly(member), int(value))
-    return PropertyTable(ids=ids, source=source, members={k: int(v) for k, v in members.items()})
+        low = member.lower()
+        if low in REPLAYABLE:
+            ids.setdefault(_friendly(member), int(value))
+        elif low in SPECIAL:
+            special.setdefault(low, int(value))
+        else:
+            unknown[member] = int(value)
+    return PropertyTable(
+        ids=ids, source=source, members={k: int(v) for k, v in members.items()},
+        special=special, unknown=unknown,
+    )
 
 
 def _parse_override(raw: str) -> dict[str, int]:
@@ -192,31 +244,22 @@ def _cached_enum(obj: Any, enum_name: str) -> dict[str, int] | None:
 
 def property_table(text_obj: Any) -> PropertyTable:
     """The CatTextProperty table of this installation: the type library, else
-    a nameless numeric scan (replay only). The environment override ADDS to
-    or CORRECTS individual members of that base, it never replaces it: every
-    property it does not name is still read and replayed."""
+    the values confirmed on R428 SP6. The environment override ADDS to or
+    CORRECTS individual members of that base, it never replaces it."""
     raw = os.environ.get(ENV_OVERRIDE)
     override = _parse_override(raw) if raw and raw.strip() else {}
     members = _cached_enum(text_obj, TEXT_PROPERTY_ENUM)
-    if members:
-        if not override:
-            return _table_from_members(members, SOURCE_TYPELIB)
-        # Member names are matched case-insensitively; the override goes
-        # first so that it also wins between two spellings of one property.
-        canonical = {member.lower(): member for member in members}
-        merged = {canonical.get(member.lower(), member): value for member, value in override.items()}
-        for member, value in members.items():
-            merged.setdefault(member, value)
-        return _table_from_members(merged, SOURCE_ENV)
-    scan = {f"param_{i}": i for i in SCAN_IDS}
+    source = SOURCE_TYPELIB if members else SOURCE_DEFAULT
+    members = members or R428_TEXT_PROPERTIES
     if not override:
-        return PropertyTable(ids=scan, source=SOURCE_SCAN, scanned=frozenset(scan))
-    named = _table_from_members(override, SOURCE_ENV)
-    claimed = set(named.ids.values())
-    rest = {key: pid for key, pid in scan.items() if pid not in claimed and key not in named.ids}
-    return PropertyTable(
-        ids={**named.ids, **rest}, source=SOURCE_ENV, members=named.members, scanned=frozenset(rest),
-    )
+        return _table_from_members(members, source)
+    # Member names are matched case-insensitively; the override goes first
+    # so that it also wins between two spellings of one property.
+    canonical = {member.lower(): member for member in members}
+    merged = {canonical.get(member.lower(), member): value for member, value in override.items()}
+    for member, value in members.items():
+        merged.setdefault(member, value)
+    return _table_from_members(merged, SOURCE_ENV)
 
 
 def anchor_code(text_obj: Any, anchor: str) -> tuple[int, str]:
@@ -255,7 +298,12 @@ def anchor_name(text_obj: Any, code: Any) -> str | None:
 def color_to_code(value: Any) -> int:
     """'#RRGGBB' / '#RRGGBBAA' -> the signed 32-bit RGBA long of CATIA text
     colours (R<<24 | G<<16 | B<<8 | A; opaque red = -16776961, as in the V5
-    DrawingTextProperties.Color reference). UNVERIFIED on R428: read back."""
+    DrawingTextProperties.Color reference).
+
+    NOT ESTABLISHED on R428 SP6: live, catColor read 255 for default black
+    and a write of 1 read back 255, which fits this packing (alpha forced to
+    255) but does not prove it. Callers read the value back and report a
+    mismatch; a replay copies the raw integer and needs no encoding."""
     if isinstance(value, bool):
         raise InvalidArgument(f"Invalid colour {value!r}: use '#RRGGBB'.")
     if isinstance(value, int):
@@ -339,8 +387,10 @@ def _is_default(key: str, value: Any) -> bool:
     if key in FONT_KEYS:
         return False
     if key == "color":
-        # 0 and opaque black: nothing a reader needs to see on every run.
+        # 0 and opaque black (255, the live default): not worth a run.
         return value in (0, 255, None)
+    if value == NON_ZERO_DEFAULTS.get(key.lower()):
+        return True
     return not value
 
 
@@ -351,10 +401,32 @@ def _get_param(text_obj: Any, pid: int, start: int, length: int) -> int:
     return int(text_obj.GetParameterOnSubString(pid, start, length))
 
 
-def _read(text_obj: Any, table: PropertyTable, key: str, start: int, length: int) -> Any:
+def font_size_to_param(size_mm: float) -> int:
+    """Millimetres -> the catFontSize substring value (1/1000 mm: 3.5 -> 3500)."""
+    return round(float(size_mm) * FONT_SIZE_UNITS_PER_MM)
+
+
+def param_to_font_size(raw: Any) -> float:
+    return round(int(raw) / FONT_SIZE_UNITS_PER_MM, 6)
+
+
+def _size_param(text_obj: Any, table: PropertyTable, member: str) -> int | None:
+    """The catFontSize id when the size has to go through the substring
+    parameter because the text exposes no Get/SetFontSize, else None."""
+    if name_exists(text_obj, member):
+        return None
+    twin = "GetParameterOnSubString" if member.startswith("Get") else "SetParameterOnSubString"
+    return table.special.get("catfontsize") if name_exists(text_obj, twin) else None
+
+
+def _read(
+    text_obj: Any, table: PropertyTable, key: str, start: int, length: int, size_param: int | None = None
+) -> Any:
     if key == "font_name":
         return str(text_obj.GetFontName(start, length))
     if key == "font_size":
+        if size_param is not None:
+            return param_to_font_size(_get_param(text_obj, size_param, start, length))
         return round(float(text_obj.GetFontSize(start, length)), 6)
     return _get_param(text_obj, table.ids[key], start, length)
 
@@ -362,6 +434,9 @@ def _read(text_obj: Any, table: PropertyTable, key: str, start: int, length: int
 def _write(text_obj: Any, pid: int | None, key: str, start: int, length: int, value: Any) -> None:
     if key == "font_name":
         text_obj.SetFontName(start, length, str(value))
+    elif key == "font_size" and pid is not None:
+        # No SetFontSize on this text: catFontSize, in 1/1000 mm.
+        text_obj.SetParameterOnSubString(pid, start, length, font_size_to_param(value))
     elif key == "font_size":
         text_obj.SetFontSize(start, length, float(value))
     else:
@@ -378,9 +453,11 @@ def validate_range(
 ) -> tuple[int, int]:
     """The (first character, count) pair to hand to CATIA.
 
-    Character positions are 1-BASED. ``whole_text=True`` gives CATIA's
-    whole-text form (0, 0); a literal start of 0 is refused so a 0-based
-    index can never be mistaken for it."""
+    Character positions are 1-BASED (confirmed live on R428 SP6).
+    ``whole_text=True`` gives CATIA's whole-text form (0, 0). A literal
+    start of 0 is refused: CATIA takes a start of 0 with ANY count as the
+    whole text, so a 0-based index would silently format everything. A range
+    past the end is refused too: CATIA would silently do nothing."""
     if whole_text:
         if start is not None or length is not None:
             raise InvalidArgument("Pass either whole_text=true or start and length, not both.")
@@ -537,8 +614,16 @@ _MEMBERS = (
 )
 
 
-def _read_whole(text_obj: Any, missing: list[str]) -> dict[str, Any]:
+def _read_whole(text_obj: Any, missing: list[str], table: PropertyTable | None = None) -> dict[str, Any]:
     whole: dict[str, Any] = {}
+    # The alignment is a paragraph property: one whole-text read (0, 0), not
+    # a per-character run (MIXED_ALIGNMENT when the paragraphs differ).
+    pid = table.special.get(ALIGNMENT) if table is not None else None
+    if pid is not None and "GetParameterOnSubString" not in missing:
+        try:
+            whole["alignment"] = _get_param(text_obj, pid, 0, 0)
+        except Exception:  # noqa: BLE001, S110 - guarded COM read
+            pass
     for attr in WHOLE_ATTRS:
         try:
             value = getattr(text_obj, attr)
@@ -550,7 +635,8 @@ def _read_whole(text_obj: Any, missing: list[str]) -> dict[str, Any]:
             whole[attr] = int(value) if attr in ("FrameType", "AnchorPosition") else float(value)
         except (TypeError, ValueError):
             continue
-    # Whole-text form (0, 0), as the field-proven SetFontSize(0, 0, size).
+    # Whole-text form (0, 0): GetFontName / GetFontSize(0, 0) confirmed live
+    # on R428 SP6 (the size in mm, also on a text of mixed sizes).
     if "GetFontName" not in missing:
         try:
             whole["font_name"] = str(text_obj.GetFontName(0, 0))
@@ -574,7 +660,8 @@ def snapshot_format(
     read_only: bool = False,
 ) -> TextFormat:
     """Read the format of every character (1-based GetParameterOnSubString /
-    GetFontName / GetFontSize, one character at a time) of at most
+    GetFontName / GetFontSize, one character at a time, positions 1..len
+    only: 0 is the whole text and len+1 answers for the last character) of at most
     `max_chars` characters. Read-only; never raises for a missing member:
     `missing` and `unreadable` say what could not be read (a failed read is
     retried once; a key that still fails is dropped from EVERY row and
@@ -589,9 +676,11 @@ def snapshot_format(
     active = [] if "GetParameterOnSubString" in missing else [
         k for k in table.ids if keys is None or k in keys
     ]
+    size_param = _size_param(text_obj, table, "GetFontSize")
     active += [
         k for k, member in (("font_name", "GetFontName"), ("font_size", "GetFontSize"))
-        if member not in missing and (keys is None or k in keys)
+        if (member not in missing or (k == "font_size" and size_param is not None))
+        and (keys is None or k in keys)
     ]
     chars: list[dict[str, Any]] = []
     unreadable: dict[str, str] = {}
@@ -600,11 +689,11 @@ def snapshot_format(
         row: dict[str, Any] = {}
         for key in list(active):
             try:
-                row[key] = _read(text_obj, table, key, pos, 1)
+                row[key] = _read(text_obj, table, key, pos, 1, size_param)
             except Exception:  # noqa: BLE001 - guarded COM read, retried once
                 # A busy server rejects single calls (RPC_E_CALL_REJECTED).
                 try:
-                    row[key] = _read(text_obj, table, key, pos, 1)
+                    row[key] = _read(text_obj, table, key, pos, 1, size_param)
                 except Exception as error:  # noqa: BLE001 - guarded COM read
                     unreadable[key] = str(error)
                     unreadable_at[key] = pos
@@ -613,14 +702,8 @@ def snapshot_format(
     for row in chars:
         for key in unreadable:
             row.pop(key, None)
-    # A numeric scan probes ids that may not exist: one that fails on the
-    # first character is not a property of this release, not worth reporting.
-    # A scanned id that reads and THEN fails is a real gap and is kept.
-    absent = [k for k in unreadable if k in table.scanned and unreadable_at[k] == 1]
-    for key in absent:
-        del unreadable[key], unreadable_at[key]
     return TextFormat(
-        text=content, scanned=scanned, chars=chars, whole=_read_whole(text_obj, missing),
+        text=content, scanned=scanned, chars=chars, whole=_read_whole(text_obj, missing, table),
         table=table, missing=missing, unreadable=unreadable, unreadable_at=unreadable_at,
     )
 
@@ -689,6 +772,7 @@ def map_format(
                   inserted characters inherit from the character before.
     Inheriting means font, weight, style and colour, never a frame
     (NOT_INHERITED): new characters next to a framed one are not framed.
+    A line break is an ordinary character here (one position in CATIA too).
     `complete` is False when `old` covers only the head of the old text: then
     nothing is invented past it."""
     return _map(old, old_text, new_text, mapping, complete)[0]
@@ -729,8 +813,37 @@ def _op_row(key: str, start: int, length: int, value: Any, **extra: Any) -> dict
 # ── explicit properties ──
 
 
+def _refuse_special(table: PropertyTable, pid: int, asked: Any, whole: bool) -> None:
+    """Refuse the CatTextProperty members that are not per-character values."""
+    by_id = {value: low for low, value in table.special.items()}
+    low = by_id.get(pid)
+    if low == PARAGRAPH:
+        raise InvalidArgument(
+            f"'{asked}' is catParagraph, which is not a format: setting it INSERTS A LINE BREAK "
+            "into the text (seen live on R428 SP6). Put the line break in the text itself "
+            "(a newline in catia_drawing_edit_text). Nothing was written."
+        )
+    if low == PLAIN:
+        raise InvalidArgument(
+            f"'{asked}' is catPlain, which does not read back and whose effect is not "
+            "established (live on R428 SP6 the other properties of the range were still set "
+            "after it): it is not offered. Clear properties one by one (bold=false, "
+            "frame='none', ...). Nothing was written."
+        )
+    if low in FONT_MEMBERS:
+        raise InvalidArgument(
+            f"'{asked}' is {low}: use '{FONT_MEMBERS[low]}' (a font name, or a size in mm; the "
+            "raw catFontSize value is in 1/1000 mm and catFontName is an index). Nothing was written."
+        )
+    if low == ALIGNMENT and not whole:
+        raise InvalidArgument(
+            f"'{asked}' is catAlignment, which applies to whole paragraphs, not to a "
+            "character range: pass it with whole_text=true. Nothing was written."
+        )
+
+
 def _resolve_properties(
-    text_obj: Any, table: PropertyTable, properties: Any
+    text_obj: Any, table: PropertyTable, properties: Any, whole: bool = False
 ) -> list[tuple[str, int | None, Any]]:
     """Validated [(key, CatTextProperty id or None for fonts, COM value)].
     Raises InvalidArgument / UnsupportedCapability before anything is written."""
@@ -746,9 +859,10 @@ def _resolve_properties(
         low = key.lower()
         if low in FONT_KEYS:
             member = "SetFontName" if low == "font_name" else "SetFontSize"
-            if not name_exists(text_obj, member):
+            via = _size_param(text_obj, table, member) if low == "font_size" else None
+            if not name_exists(text_obj, member) and via is None:
                 raise UnsupportedCapability(f"This text exposes no {member}: '{low}' cannot be set.")
-            resolved.append((low, None, _encode(low, value)))
+            resolved.append((low, via, _encode(low, value)))
             continue
         if not name_exists(text_obj, "SetParameterOnSubString"):
             raise UnsupportedCapability(
@@ -770,11 +884,13 @@ def _resolve_properties(
             continue
         number = re.fullmatch(r"(?:param_)?(\d+)", low)
         if number:
+            _refuse_special(table, int(number.group(1)), raw_key, whole)
             resolved.append((key, int(number.group(1)), _encode(key, value)))
             continue
         by_member = {m.lower(): (m, v) for m, v in table.members.items()}
         if low in by_member:
             member, pid = by_member[low]
+            _refuse_special(table, pid, raw_key, whole)
             resolved.append((_friendly(member), pid, _encode(_friendly(member), value)))
             continue
         raise InvalidArgument(
@@ -784,6 +900,13 @@ def _resolve_properties(
         )
     if not resolved:
         raise InvalidArgument("Every property passed was null: nothing to apply.")
+    switched_on = {key for key, _, value in resolved if value}
+    for first, second in EXCLUSIVE_PAIRS:
+        if first in switched_on and second in switched_on:
+            raise InvalidArgument(
+                f"'{first}' and '{second}' are mutually exclusive in CATIA (setting one clears "
+                "the other): pass only one of them. Nothing was written."
+            )
     return resolved
 
 
@@ -804,7 +927,7 @@ def normalise_runs(text_obj: Any, table: PropertyTable, runs: Any, text_length: 
         )
         out.append({
             "start": first, "length": count,
-            "ops": _resolve_properties(text_obj, table, run.get("properties")),
+            "ops": _resolve_properties(text_obj, table, run.get("properties"), bool(run.get("whole_text"))),
         })
     return out
 
@@ -832,7 +955,7 @@ def apply_format(
     table = table or property_table(text_obj)
     content = content_of(text_obj, reader)
     first, count = validate_range(len(content), start, length, whole_text)
-    ops = _resolve_properties(text_obj, table, properties)
+    ops = _resolve_properties(text_obj, table, properties, bool(whole_text))
     applied: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     if whole_text:
@@ -847,14 +970,15 @@ def apply_format(
             continue
         row: dict[str, Any] = {"property": key, "value": public_value(key, value), "verified": None}
         getter = {"font_name": "GetFontName", "font_size": "GetFontSize"}.get(key, "GetParameterOnSubString")
-        if name_exists(text_obj, getter):
+        read_size = _size_param(text_obj, table, "GetFontSize") if key == "font_size" else None
+        if name_exists(text_obj, getter) or read_size is not None:
             row["verified"] = True if positions else None
             for pos in positions:
                 try:
                     if key == "font_name":
                         actual: Any = str(text_obj.GetFontName(pos, 1))
                     elif key == "font_size":
-                        actual = float(text_obj.GetFontSize(pos, 1))
+                        actual = _read(text_obj, table, key, pos, 1, read_size)
                     else:
                         actual = _get_param(text_obj, pid, pos, 1)
                 except Exception as error:  # noqa: BLE001 - guarded COM read
@@ -881,7 +1005,43 @@ def apply_format(
 # ── content write with replay ──
 
 
+def _restore_alignment(text_obj: Any, before: TextFormat, report: dict[str, Any]) -> None:
+    """The paragraph alignment after a content write. A text that had ONE
+    alignment gets it back through the whole-text form (0, 0) when the write
+    changed it; a text of mixed alignments is only reported (which paragraph
+    carried which is not something a read gives back reliably). The
+    whole-text catAlignment WRITE is unverified live: it is read back."""
+    wanted = before.whole.get("alignment")
+    pid = before.table.special.get(ALIGNMENT)
+    if wanted is None or pid is None:
+        return
+    try:
+        now = _get_param(text_obj, pid, 0, 0)
+    except Exception:  # noqa: BLE001 - guarded COM read
+        return
+    if now == wanted:
+        return
+    if wanted == MIXED_ALIGNMENT:
+        report["warnings"].append(
+            "The paragraphs of this text had different alignments before the content write "
+            "and no longer do: the alignment is a paragraph property and was not put back. "
+            "Check the text with catia_screenshot."
+        )
+        return
+    try:
+        text_obj.SetParameterOnSubString(pid, 0, 0, wanted)
+        back = _get_param(text_obj, pid, 0, 0)
+    except Exception as error:  # noqa: BLE001 - reported
+        report["whole_text_not_restored"]["alignment"] = {"wanted": wanted, "error": str(error)}
+        return
+    if back == wanted:
+        report["whole_text_restored"]["alignment"] = wanted
+    else:
+        report["whole_text_not_restored"]["alignment"] = {"wanted": wanted, "read_back": back}
+
+
 def _restore_whole(text_obj: Any, before: TextFormat, report: dict[str, Any]) -> None:
+    _restore_alignment(text_obj, before, report)
     for attr in WHOLE_ATTRS:
         if attr not in before.whole:
             continue
@@ -1061,11 +1221,10 @@ def set_text_preserving(
                 "These character properties could not be read on this text, so they could "
                 f"not be preserved: {_unreadable_text(before.unreadable)}."
             )
-    if preserve and table.named and table.scanned:
+    if preserve and table.source == SOURCE_DEFAULT:
         report["warnings"].append(
-            f"{ENV_OVERRIDE} names only some CatTextProperty members and the type library "
-            "could not be read: the other properties were copied by numeric property id "
-            "(nameless), so runs list them as 'param_N' keys."
+            "CatTextProperty could not be read from the type library of this CATIA: the values "
+            "confirmed on 3DEXPERIENCE R428 SP6 were used. Check format_after on another release."
         )
 
     if writer is not None:
@@ -1104,6 +1263,7 @@ def set_text_preserving(
     # its verification must cover every character that was written.
     post_cap = max(cap, len(after_text))
     keys = before.keys
+    size_param = _size_param(text_obj, table, "SetFontSize")
     current = snapshot_format(text_obj, max_chars=post_cap, table=table, reader=reader, keys=keys or None)
     target: list[dict[str, Any] | None]
     if explicit is not None:
@@ -1111,6 +1271,14 @@ def set_text_preserving(
         target = [None] * current.scanned
         for run in explicit:
             first, count = run["start"], run["length"]
+            if first and first + count - 1 > current.scanned:
+                # CATIA silently ignores a range past the end: say so instead.
+                for key, _pid, value in run["ops"]:
+                    report["not_replayed"].append(_op_row(
+                        key, first, count, value,
+                        reason=f"outside the text, which has {current.scanned} character(s) after the write",
+                    ))
+                continue
             for key, pid, value in run["ops"]:
                 ops.append((key, pid, first, count, value))
                 span = range(current.scanned) if first == 0 else range(first - 1, min(first - 1 + count, current.scanned))
@@ -1126,8 +1294,10 @@ def set_text_preserving(
         for start0, count, source0 in spans:
             report["inherited"].append({"start": start0 + 1, "length": count, "from": source0 + 1})
         _growth_warnings(before, target, spans, report)
+        # Only passive per-character properties and the fonts ever reach
+        # here (table.ids holds no catParagraph / catPlain / catAlignment).
         ops = [
-            (key, table.ids.get(key), first, count, value)
+            (key, size_param if key == "font_size" else table.ids.get(key), first, count, value)
             for key, first, count, value in _diff_ops(target, current.chars, keys)
         ]
     report["wiped"] = (bool(ops) and explicit is None) or bool(report["whole_text_restored"])
@@ -1159,7 +1329,7 @@ def set_text_preserving(
             row.update(fresh)
         final = TextFormat(
             text=reread.text, scanned=min(reread.scanned, len(merged)),
-            chars=merged[:reread.scanned], whole=_read_whole(text_obj, current.missing),
+            chars=merged[:reread.scanned], whole=_read_whole(text_obj, current.missing, table),
             table=table, missing=current.missing, unreadable=unverified,
             unreadable_at={
                 k: pos for k, pos in {**current.unreadable_at, **reread.unreadable_at}.items()

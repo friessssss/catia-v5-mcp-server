@@ -5,15 +5,17 @@ box, optionally with a drilled hole), and the measurement doubles answer the
 way the two platforms do: CATIA V5 through SPAWorkbench.GetMeasurable(ref)
 (scalars in MKS, arrays through SystemService.Evaluate), 3DEXPERIENCE
 through MeasurableService.GetMeasurable(ref, code) with scalar
-out-parameters. They establish orchestration contracts only; nothing here
-proves live CATIA behaviour.
+out-parameters. The 3DEXPERIENCE measurable reproduces the units and the
+missing members seen live on R428 SP6 (2026-11-10, see Measurable3DX); the
+rest establishes orchestration contracts only and proves no live CATIA
+behaviour.
 """
 
 from __future__ import annotations
 
 import math
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 from catia_mcp.connection import PLATFORM_3DX, PLATFORM_V5, CATIAConnection
 from catia_mcp.tools.part_design import PartDesignTools
@@ -65,10 +67,17 @@ class _Measurable:
     """Members exist only where the geometry supports them (name_exists),
     array methods answer through `_fill_<Method>` / `_outs_<Method>`."""
 
+    # Methods that only answer one calling convention: {"Name": "fill" | "out"}.
+    # Empty = either works (unknown, or not relevant to the test).
+    conventions: ClassVar[dict[str, str]] = {}
+
     def _array(self, method: str, values: list[float]) -> None:
         setattr(self, method, None)
-        setattr(self, f"_fill_{method}", lambda: [float(v) for v in values])
-        setattr(self, f"_outs_{method}", lambda: [float(v) for v in values])
+        only = self.conventions.get(method)
+        if only in (None, "fill"):
+            setattr(self, f"_fill_{method}", lambda: [float(v) for v in values])
+        if only in (None, "out"):
+            setattr(self, f"_outs_{method}", lambda: [float(v) for v in values])
 
 
 class V5Measurable(_Measurable):
@@ -117,10 +126,24 @@ class V5Measurable(_Measurable):
 class Measurable3DX(_Measurable):
     """One 3DEXPERIENCE measurable exposing whatever applies to the element
     (GetMeasurable hands back the type that is asked for; only the members
-    the geometry supports resolve)."""
+    the geometry supports resolve).
 
-    def __init__(self, geometry: dict[str, Any]) -> None:
+    `profile="r428"` (default) is what the live run on R428 SP6 showed on
+    2026-11-10: area and volume in MKS, but GetLength and GetRadius already
+    in mm, and a curve measurable WITHOUT GetPointsOnCurve / GetCOG (edges
+    came back with no start, end or mid point). The other profiles are a
+    hypothetical release whose lengths are metres and whose curves give
+    their points ("mks_points") or not ("mks"), kept so the unit cross-check
+    is tested both ways.
+
+    R428 type information: GetCOfG and GetPoint take scalar out-parameters
+    (a filled array is refused), GetPlane fills an array."""
+
+    conventions: ClassVar[dict[str, str]] = {"GetCOfG": "out", "GetPoint": "out", "GetPlane": "fill"}
+
+    def __init__(self, geometry: dict[str, Any], profile: str = "r428") -> None:
         kind = geometry["type"]
+        raw = 1.0 if profile == "r428" else 1000.0
         if "volume" in geometry:
             self.GetVolume = lambda: geometry["volume"] / 1e9
             self._array("GetCOfG", geometry["centroid"])
@@ -132,17 +155,18 @@ class Measurable3DX(_Measurable):
             u, v = plane_axes(geometry["normal"], geometry.get("flipped", False))
             self._array("GetPlane", [*geometry.get("origin", geometry["centroid"]), *u, *v])
         elif kind == "cylinder":
-            self.GetRadius = lambda: geometry["radius"] / 1000.0
+            self.GetRadius = lambda: geometry["radius"] / raw
             self._array("GetAxis", geometry["axis"])
         elif kind == "line":
             start, end = geometry["start"], geometry["end"]
-            self.GetLength = lambda: math.dist(start, end) / 1000.0
-            middle = [(start[i] + end[i]) / 2 for i in range(3)]
-            self._array("GetPointsOnCurve", [*start, *middle, *end])
+            self.GetLength = lambda: math.dist(start, end) / raw
+            if profile == "mks_points":
+                middle = [(start[i] + end[i]) / 2 for i in range(3)]
+                self._array("GetPointsOnCurve", [*start, *middle, *end])
             self._array("GetDirection", _unit(_sub(end, start)))
         elif kind == "circle":
-            self.GetLength = lambda: 2 * math.pi * geometry["radius"] / 1000.0
-            self.GetRadius = lambda: geometry["radius"] / 1000.0
+            self.GetLength = lambda: 2 * math.pi * geometry["radius"] / raw
+            self.GetRadius = lambda: geometry["radius"] / raw
             self._array("GetCenter", geometry["center"])
         elif kind == "point":
             self._array("GetPoint", geometry["point"])
@@ -264,9 +288,14 @@ class ModelRig:
     Deleting through the selection removes the feature from its body and is
     recorded in `deleted`."""
 
-    def __init__(self, platform: str = PLATFORM_3DX, *, length_scale: float = 1000.0) -> None:
+    def __init__(
+        self, platform: str = PLATFORM_3DX, *, length_scale: float = 1000.0, profile: str = "r428"
+    ) -> None:
         self.platform = platform
-        self.length_scale = length_scale
+        self.length_scale = length_scale  # CATIA V5 raw length unit
+        self.profile = profile  # 3DEXPERIENCE measurable behaviour
+        self.measurable_calls = 0
+        self.service_fetches = 0
         self.part = make_part()
         self.body = SolidBody("PartBody")
         self.part.MainBody = self.body
@@ -318,10 +347,11 @@ class ModelRig:
         raise RuntimeError("GetMeasurable failed")
 
     def _measurable_3dx(self, target: Any, code: int) -> Any:
+        self.measurable_calls += 1
         if isinstance(target, Ref):
-            return Measurable3DX(target.geometry)
+            return Measurable3DX(target.geometry, self.profile)
         if isinstance(target, SolidBody):
-            return Measurable3DX(self._body_geometry(target))
+            return Measurable3DX(self._body_geometry(target), self.profile)
         raise RuntimeError("The method GetMeasurable failed")
 
     # model changes

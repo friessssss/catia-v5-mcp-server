@@ -44,39 +44,57 @@ MODEL_ASSUMPTIONS = (
         "report 2026-11-03)."
     ),
     (
-        "DrawingText: assigning Text clears every substring property and resets FrameType "
-        "(coworker finding; exactly which properties survive is what "
-        "scripts/probe_drawing_text.py measures live)."
+        "DrawingText follows what was measured live on 3DEXPERIENCE R428 SP6 (2026-11-10): "
+        "assigning Text clears every per-character property while FrameType and the "
+        "whole-text font survive; positions are 1-based; a start of 0 addresses the whole "
+        "text whatever the count; a read past the end answers for the last character and a "
+        "write there does nothing; catParagraph inserts a line break; catPlain does not read "
+        "back; underline / overline and subscript / superscript exclude each other; "
+        "catFontSize is in 1/1000 mm; WrappingWidth cannot be read until it is set; a new "
+        "text is named 'Text N'."
     ),
     (
-        "DrawingText substring positions are 1-based; (0, 0) addresses the whole text; a "
-        "range starting below 1 is clipped to the characters it still covers (ASSUMED)."
-    ),
-    (
-        "CatTextProperty / CatTextFrameType integers are placeholders, not read from a "
-        "CATIA type library."
+        "CatTextProperty / CatTextFrameType carry the values of the R428 SP6 type library; "
+        "the mock has no type library of its own."
     ),
 )
 
-# Placeholder enum values exposed as Application.mock_enums (see MODEL_ASSUMPTIONS).
+# Enum values exposed as Application.mock_enums: those of the R428 SP6 type
+# library (see MODEL_ASSUMPTIONS).
 MOCK_ENUMS: dict[str, dict[str, int]] = {
     "CatTextProperty": {
         "catBold": 0,
         "catItalic": 1,
         "catUnderline": 2,
-        "catStrikethru": 3,
-        "catOverline": 4,
-        "catSuperscript": 5,
-        "catSubscript": 6,
-        "catColor": 7,
-        "catBorder": 8,
+        "catOverline": 3,
+        "catStrikethrough": 4,
+        "catSubscript": 5,
+        "catSuperscript": 6,
+        "catFontSize": 7,
+        "catParagraph": 8,
+        "catPlain": 9,
+        "catColor": 10,
+        "catFontName": 11,
+        "catBorder": 12,
+        "catAlignment": 13,
+        "catCharRatio": 14,
+        "catCharSpacing": 15,
+        "catKerning": 16,
     },
     "CatTextFrameType": {
         "catNone": 0,
         "catRectangle": 1,
+        "catSquare": 2,
         "catCircle": 3,
+        "catScoredCircle": 4,
         "catDiamond": 5,
         "catTriangle": 6,
+        "catRightFlag": 7,
+        "catLeftFlag": 8,
+        "catBothFlag": 9,
+        "catOblong": 10,
+        "catEllipse": 11,
+        "catCustom": 12,
     },
 }
 
@@ -1036,23 +1054,39 @@ class Editor(MockObject):
 # ── Drawing ──
 
 
+_TEXT = MOCK_ENUMS["CatTextProperty"]
+# Per-character values of a fresh text (everything else reads 0).
+_TEXT_DEFAULTS = {_TEXT["catColor"]: 255, _TEXT["catFontName"]: 1, _TEXT["catCharRatio"]: 100}
+_TEXT_EXCLUSIVE = {
+    _TEXT["catUnderline"]: _TEXT["catOverline"],
+    _TEXT["catOverline"]: _TEXT["catUnderline"],
+    _TEXT["catSubscript"]: _TEXT["catSuperscript"],
+    _TEXT["catSuperscript"]: _TEXT["catSubscript"],
+}
+
+
 class DrawingText(MockObject):
-    """Text annotation modelling the substring-property behaviour reported
-    from the field (see MODEL_ASSUMPTIONS)."""
+    """Text annotation behaving as measured live on R428 SP6 (see
+    MODEL_ASSUMPTIONS)."""
 
     def __init__(self, name: str, text: str, x: float, y: float) -> None:
         self.Name = name
-        self._text = str(text)
         self.x, self.y = float(x), float(y)
         self.FrameType = 0
         self.AnchorPosition = 1
         self.Angle = 0.0
-        self.WrappingWidth = 0.0
+        self._wrapping_width: float | None = None
         self._font_name = "Mock Sans"
         self._font_size = 3.5
-        # property code -> {1-based position: value}
-        self._runs: dict[int, dict[int, int]] = {}
+        self._text = str(text)
+        # One {property code: value} per character, plus its own "font".
+        self._chars: list[dict[Any, Any]] = [self._blank() for _ in self._text]
         self.Parent: Any = None
+
+    def _blank(self) -> dict[Any, Any]:
+        return {
+            **_TEXT_DEFAULTS, _TEXT["catFontSize"]: round(self._font_size * 1000), "font": self._font_name,
+        }
 
     @property
     def Text(self) -> str:
@@ -1061,51 +1095,97 @@ class DrawingText(MockObject):
     @Text.setter
     def Text(self, value: str) -> None:
         self._text = str(value)
-        self._runs = {}
-        self.FrameType = 0
+        self._chars = [self._blank() for _ in self._text]
 
-    def _positions(self, first: int, count: int) -> list[int]:
+    @property
+    def WrappingWidth(self) -> float:
+        if self._wrapping_width is None:
+            raise MockError("The method WrappingWidth failed (the text has no wrapping width)")
+        return self._wrapping_width
+
+    @WrappingWidth.setter
+    def WrappingWidth(self, value: float) -> None:
+        self._wrapping_width = float(value)
+
+    def _written(self, first: int, count: int) -> list[int]:
+        """0-based indexes a WRITE touches: start 0 = all, past the end = none."""
         first, count = int(first), int(count)
-        if first == 0 and count == 0:
-            return list(range(1, len(self._text) + 1))
         if count < 0:
             raise MockError("substring call: the character count cannot be negative")
-        return [p for p in range(first, first + count) if 1 <= p <= len(self._text)]
+        total = len(self._chars)
+        if first == 0:
+            return list(range(total))
+        if first < 0 or first > total:
+            return []
+        return list(range(first - 1, min(first - 1 + count, total)))
+
+    def _value(self, index: int, prop: int) -> int:
+        if prop == _TEXT["catParagraph"]:
+            return int(self._text[index] == "\n")
+        return int(self._chars[index].get(prop, 0))
 
     def SetParameterOnSubString(self, prop: int, first: int, count: int, value: int) -> None:
-        run = self._runs.setdefault(int(prop), {})
-        for position in self._positions(first, count):
-            if int(value) == 0:
-                run.pop(position, None)
-            else:
-                run[position] = int(value)
+        prop, value = int(prop), int(value)
+        span = self._written(first, count)
+        if not span or prop == _TEXT["catPlain"]:
+            return
+        if prop == _TEXT["catParagraph"]:
+            if value:  # an action: a line break after the range
+                at = span[-1] + 1
+                self._text = self._text[:at] + "\n" + self._text[at:]
+                self._chars.insert(at, dict(self._chars[at - 1]))
+            return
+        if prop == _TEXT["catAlignment"]:  # a paragraph property
+            start = self._text.rfind("\n", 0, span[0]) + 1
+            end = self._text.find("\n", span[-1])
+            span = list(range(start, len(self._chars) if end < 0 else end + 1))
+        if prop == _TEXT["catColor"]:  # live: a write of 1 read back 255
+            value = (value & 0xFFFFFFFF) | 0xFF
+            value = value - (1 << 32) if value >= (1 << 31) else value
+        for index in span:
+            self._chars[index][prop] = value
+            if value and prop in _TEXT_EXCLUSIVE:
+                self._chars[index][_TEXT_EXCLUSIVE[prop]] = 0
 
     def GetParameterOnSubString(self, prop: int, first: int, count: int) -> int:
-        positions = self._positions(first, count)
-        if not positions:
+        prop, first = int(prop), int(first)
+        total = len(self._chars)
+        if not total or prop == _TEXT["catPlain"]:
             return 0
-        run = self._runs.get(int(prop), {})
-        values = {run.get(p, 0) for p in positions}
-        # A mixed range reads as 0 here; what live CATIA answers is unknown.
-        return values.pop() if len(values) == 1 else 0
+        if first == 0:  # the whole text: 0 when mixed (-1 for the alignment)
+            values = {self._value(index, prop) for index in range(total)}
+            return values.pop() if len(values) == 1 else (-1 if prop == _TEXT["catAlignment"] else 0)
+        return self._value(min(max(first, 1), total) - 1, prop)  # past the end: the last one
 
-    def SetFontName(self, _first: int, _count: int, name: str) -> None:
-        self._font_name = str(name)
+    def SetFontName(self, first: int, count: int, name: str) -> None:
+        if int(first) == 0:
+            self._font_name = str(name)
+        for index in self._written(first, count):
+            self._chars[index]["font"] = str(name)
 
-    def GetFontName(self, _first: int, _count: int) -> str:
-        return self._font_name
+    def GetFontName(self, first: int, _count: int) -> str:
+        if int(first) == 0 or not self._chars:
+            return self._font_name
+        return self._chars[min(int(first), len(self._chars)) - 1]["font"]
 
-    def SetFontSize(self, _first: int, _count: int, size: float) -> None:
-        self._font_size = float(size)
+    def SetFontSize(self, first: int, count: int, size: float) -> None:
+        if int(first) == 0:
+            self._font_size = float(size)
+        for index in self._written(first, count):
+            self._chars[index][_TEXT["catFontSize"]] = round(float(size) * 1000)
 
-    def GetFontSize(self, _first: int, _count: int) -> float:
-        return self._font_size
+    def GetFontSize(self, first: int, _count: int) -> float:
+        if int(first) == 0 or not self._chars:
+            return self._font_size
+        return self._chars[min(int(first), len(self._chars)) - 1][_TEXT["catFontSize"]] / 1000.0
 
 
 class Texts(Collection):
     def Add(self, text: str, x: float, y: float) -> DrawingText:
         view: DrawingView = self.Parent
-        item = DrawingText(view._sheet._drawing._next_name("Text"), text, x, y)
+        # R428 names a new text 'Text 1' (a space), not 'Text.1'.
+        name = view._sheet._drawing._next_name("Text").replace(".", " ")
+        item = DrawingText(name, text, x, y)
         item.Parent = self
         return self._append(item)
 

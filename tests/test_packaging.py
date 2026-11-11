@@ -52,7 +52,7 @@ def _isolated_home(tmp_path, monkeypatch):
 @needs_tomllib
 def test_versions_and_entry_points_agree():
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert meta["version"] == __version__ == "0.4.0"
+    assert meta["version"] == __version__ == "0.4.1"
     assert meta["scripts"]["catia-mcp"] == "catia_mcp.server:main"
     assert meta["gui-scripts"]["catia-mcpw"] == "catia_mcp.server:main"
     assert meta["optional-dependencies"]["images"] == ["Pillow>=10"]

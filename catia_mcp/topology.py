@@ -26,12 +26,33 @@ in CATIA, catia_run_python, other tool modules) are caught by a cheap
 fingerprint taken at listing time: the body's feature count and the cell
 count.
 
-Nothing here has been run against a live CATIA. The measurable member names
-used for descriptors (GeometryName, GetPlane, GetAxis, GetPointsOnCurve, ...)
-come from the V5 automation reference; the 3DEXPERIENCE typed measurables
-other than volume / surface / plane / curve / point are probed by member
-name. Whatever cannot be read is left out of the descriptor: a descriptor is
-never invented.
+Confirmed live on R428 SP6 (2026-11-10), on a 100 x 60 x 40 mm block with a
+4 mm pocket patterned four times: tokens, face descriptors (type, area_mm2,
+centroid_mm, outward normal; cylinders with axis_direction and radius),
+edge type and direction, feature attribution from the generic name
+('Pad.1', 'Pocket.1', 'CircPattern.1_ResultOUT'), and the stale rejection
+of an 'Edge.1' listed two generations earlier, before anything was created.
+What that run also showed, and this module now models:
+
+- The 3DEXPERIENCE scalar lengths (curve GetLength, cylinder GetRadius) are
+  already mm, unlike the area (m2). Release 0.4.0 converted them from
+  metres and listed 60 mm edges as 60000 and 4 mm radii as 4000. The
+  platform default is now mm, and it is no longer trusted blindly: the unit
+  is cross-checked against vertex coordinates (see CellDescriber
+  .calibrate_from_body), a contradiction is corrected with a warning, and a
+  listing whose unit could not be checked says so.
+- The R428 curve measurable exposes no GetPointsOnCurve / GetCOG: edges
+  there carry no start_mm / end_mm / centroid_mm, so the unit cannot be
+  confirmed on the edge alone (the reason the wrong factor went unnoticed).
+- The first catia_list_faces of the session took 8 s for 6 faces; later
+  listings cost about 0.1 s per cell. list_cells therefore reports where
+  the time went (diagnostics kind 'topology_timing') and does less per
+  cell by default.
+
+Still not run live: CATIA V5 descriptors (member names from the V5
+automation reference), cones, spheres, circular edges on 3DEXPERIENCE,
+per-cell bounding boxes, rebind='by_descriptor'. Whatever cannot be read is
+left out of the descriptor: a descriptor is never invented.
 """
 
 from __future__ import annotations
@@ -39,6 +60,8 @@ from __future__ import annotations
 import math
 import re
 import secrets
+import time
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -59,8 +82,15 @@ MAX_DESCRIBED = 400
 # Vertices measured per face for an optional face bounding box.
 FACE_BOX_VERTEX_CAP = 32
 # Edges looked at, at most, to find one straight edge that confirms the raw
-# length unit before a V5 face listing reports radii.
+# length unit before a face listing reports radii.
 CALIBRATION_EDGE_PROBES = 24
+# Body vertices measured, at most, to cross-check the raw length unit.
+CALIBRATION_VERTEX_CAP = 200
+# The two units a raw scalar length can be in, as factors to mm.
+LENGTH_SCALES = (1.0, 1000.0)
+# Relative agreement asked of a raw length and a distance between vertices.
+_UNIT_TOLERANCE = 1e-5
+DETAIL_LEVELS = ("basic", "full")
 # Descriptor bookkeeping key (never stored or returned): the raw scalar
 # readings and the unit scale they were converted with.
 _RAW = "_raw"
@@ -197,6 +227,8 @@ class Listing:
     bbox: bool
     info: SearchInfo
     normals: str
+    # Whether the owning feature was read from the generic names.
+    features: bool = True
     # The raw-length scale the listing's length_mm / radius_mm were converted
     # with while the unit was NOT confirmed (CATIA V5); None when the unit
     # was confirmed or the listing holds no such value.
@@ -352,12 +384,22 @@ class CellDescriber:
     def __init__(self, measurer: Any) -> None:
         self.measurer = measurer
         self.conn = measurer.conn
-        # Raw length unit of scalar measures (Length, Radius): MKS like the
-        # field-confirmed Area and Volume until a line edge proves otherwise
-        # (its Length is compared with the distance between its end points,
-        # which are coordinates in mm).
-        self._length_scale = 1000.0
+        # Raw length unit of scalar measures (Length, Radius). The platform
+        # default is a starting point only: mm on 3DEXPERIENCE (confirmed
+        # live on R428 SP6, 2026-11-10: GetLength 60 for a 60 mm edge,
+        # GetRadius 4 for a 4 mm cylinder), metres on CATIA V5 (like the
+        # field-confirmed Area and Volume; unverified for lengths). It is
+        # confirmed or corrected against coordinates, which are mm on both
+        # platforms: a straight edge's end points when the measurable gives
+        # them, else the body's vertices (calibrate_from_body).
+        default = getattr(measurer, "raw_length_to_mm", None)
+        if default not in LENGTH_SCALES:
+            default = 1.0 if self.conn.is_3dx else 1000.0
+        self.default_length_scale = float(default)
+        self._length_scale = self.default_length_scale
         self._length_calibrated = False
+        # How the unit was confirmed, for the diagnostics.
+        self.length_unit_basis = "platform default, not cross-checked"
         # 3DEXPERIENCE: CATMeasurableType code that worked per extra kind,
         # and how many full probes found none (see _typed).
         self._codes: dict[str, int] = {}
@@ -371,6 +413,25 @@ class CellDescriber:
     def length_scale(self) -> float:
         """Factor from a raw Length / Radius reading to mm, as known now."""
         return self._length_scale
+
+    @property
+    def length_unit_corrected(self) -> bool:
+        """The cross-check contradicted the platform default."""
+        return self._length_calibrated and self._length_scale != self.default_length_scale
+
+    def _confirm(self, scale: float, basis: str) -> None:
+        self._length_scale = scale
+        self._length_calibrated = True
+        self.length_unit_basis = basis
+
+    def unit_report(self) -> dict[str, Any]:
+        return {
+            "raw_unit": "mm" if self._length_scale == 1.0 else "m",
+            "raw_to_mm": self._length_scale,
+            "verified": self._length_calibrated,
+            "basis": self.length_unit_basis,
+            "platform_default_raw_to_mm": self.default_length_scale,
+        }
 
     def _note_raw(self, d: dict[str, Any], field: str, value: float, scale: float) -> None:
         raw = d.setdefault(_RAW, {"scale": scale})
@@ -421,21 +482,158 @@ class CellDescriber:
         looked at; the result is kept for the describer's lifetime."""
         if self._length_calibrated:
             return True
+        return any(self.calibrate_on_edge_v5(ref) for ref in self._edge_refs(body))
+
+    def _edge_refs(self, body: Any) -> list[Any]:
         refs: list[Any] = []
         try:
             with preserved_selection(self.conn.hso) as sel:
-                info = search_cells(sel, body, "Edge", is_3dx=False)
+                info = search_cells(sel, body, "Edge", is_3dx=self.conn.is_3dx)
                 for i in range(1, min(info.count, CALIBRATION_EDGE_PROBES) + 1):
                     refs.append(sel.Item(i).Reference)
         except Exception:
+            return []
+        return refs
+
+    def _vertex_points(self, body: Any) -> list[list[float]]:
+        """Coordinates (mm) of up to CALIBRATION_VERTEX_CAP body vertices."""
+        refs: list[Any] = []
+        try:
+            with preserved_selection(self.conn.hso) as sel:
+                info = search_cells(sel, body, "Vertex", is_3dx=self.conn.is_3dx)
+                for i in range(1, min(info.count, CALIBRATION_VERTEX_CAP) + 1):
+                    refs.append(sel.Item(i).Reference)
+        except Exception:
+            return []
+        points: list[list[float]] = []
+        for ref in refs:
+            try:
+                point = [float(v) for v in self.measurer.point_mm(ref)]
+            except Exception:
+                continue
+            if len(point) == 3 and all(math.isfinite(v) for v in point):
+                points.append(point)
+        return points
+
+    def calibrate_from_body(self, body: Any, kind: str, descriptors: list[dict[str, Any]]) -> bool:
+        """Cross-check the raw length unit against the body's vertices and
+        keep the result for the describer's lifetime. True once confirmed.
+
+        Vertex coordinates are mm on both platforms (field-confirmed), and a
+        raw length is in mm or in metres. Evidence, each exact:
+
+        - a straight edge joins two vertices, so its length times the right
+          factor equals the distance between two of the body's vertices;
+        - a circular edge's vertex lies one radius from its centre;
+        - a vertex on a cylindrical face lies one radius from its axis
+          (when the measurable gives a point on the axis).
+
+        Each raw value votes for every factor it matches; a wrong factor
+        only matches when two vertex distances happen to be in ratio 1000.
+        One factor with votes and the other with none decides; so does a
+        three-to-one majority. An edge listing uses the lengths it just
+        read; a face listing reads up to CALIBRATION_EDGE_PROBES edges and
+        stops at the first that decides. Costs one vertex search plus one
+        point measure per vertex, once per CATIA session.
+
+        This is the check release 0.4.0 lacked on 3DEXPERIENCE: there the
+        curve measurable gives no end points (live on R428 SP6), nothing
+        challenged the metres default, and every length was 1000 times too
+        large."""
+        if self._length_calibrated:
+            return True
+        if kind == "Face" and not self.conn.is_3dx and self.calibrate_from_body_edges_v5(body):
+            return True
+        points = self._vertex_points(body)
+        if not points:
             return False
-        return any(self.calibrate_on_edge_v5(ref) for ref in refs)
+        pairs = sorted(
+            _norm(_sub(a, b)) for i, a in enumerate(points) for b in points[i + 1:]
+        )
+        votes = dict.fromkeys(LENGTH_SCALES, 0)
+
+        def near(values: list[float], target: float) -> bool:
+            if target <= 1e-9:
+                return False
+            tolerance = max(1e-6, _UNIT_TOLERANCE * target)
+            at = bisect_left(values, target - tolerance)
+            return at < len(values) and values[at] <= target + tolerance
+
+        def vote_line(raw: float | None) -> None:
+            if raw is None or raw <= 0:
+                return
+            for scale in LENGTH_SCALES:
+                if near(pairs, raw * scale):
+                    votes[scale] += 1
+
+        def vote_radial(d: dict[str, Any]) -> None:
+            raw = (d.get(_RAW) or {}).get("radius")
+            if raw is None or raw <= 0:
+                return
+            if d.get("center_mm"):
+                distances = sorted(_norm(_sub(p, d["center_mm"])) for p in points)
+            elif d.get("axis_origin_mm") and d.get("axis_direction"):
+                origin, axis = d["axis_origin_mm"], d["axis_direction"]
+                distances = sorted(_norm(_cross(_sub(p, origin), axis)) for p in points)
+            else:
+                return
+            for scale in LENGTH_SCALES:
+                if near(distances, raw * scale):
+                    votes[scale] += 1
+
+        def decided() -> float | None:
+            low, high = votes[LENGTH_SCALES[0]], votes[LENGTH_SCALES[1]]
+            if low and (not high or low >= 3 * high):
+                return LENGTH_SCALES[0]
+            if high and (not low or high >= 3 * low):
+                return LENGTH_SCALES[1]
+            return None
+
+        seen: set[float] = set()
+        for d in descriptors:
+            raw = d.get(_RAW) or {}
+            if d.get("type") == "line" and raw.get("length") not in seen and len(seen) < 64:
+                seen.add(raw.get("length"))
+                vote_line(raw.get("length"))
+            if "radius" in raw:
+                vote_radial(d)
+        scale = decided()
+        if scale is None and kind == "Face":
+            for ref in self._edge_refs(body):
+                d = self._describe("Edge", ref)
+                if self._length_calibrated:  # the edge gave its own end points
+                    return True
+                if d.get("type") == "line":
+                    vote_line((d.get(_RAW) or {}).get("length"))
+                else:
+                    vote_radial(d)
+                scale = decided()
+                if scale is not None:
+                    break
+        if scale is None:
+            return False
+        self._confirm(
+            scale,
+            f"raw lengths matched distances between the body's vertices "
+            f"({votes[scale]} match(es) as {'mm' if scale == 1.0 else 'm'}, "
+            f"{votes[LENGTH_SCALES[0] if scale != LENGTH_SCALES[0] else LENGTH_SCALES[1]]} "
+            "as the other unit)",
+        )
+        return True
 
     # generic readers
 
     def _array(self, obj: Any, method: str, count: int) -> list[float] | None:
         if not name_exists(obj, method):
             return None
+        reader = getattr(self.measurer, "read_array", None)
+        if reader is not None:
+            # Tries first the calling convention that last worked for this
+            # method: each failed attempt is a wasted Evaluate round trip.
+            try:
+                return reader(obj, method, count)
+            except Exception:
+                return None
         app = self.conn.app
         try:
             return call_fill_array(app, obj, method, count)
@@ -459,10 +657,11 @@ class CellDescriber:
         chord = _norm(_sub(end, start))
         if chord <= 1e-9:
             return
-        for scale in (1000.0, 1.0):
+        for scale in LENGTH_SCALES:
             if abs(raw_length * scale - chord) <= max(1e-6, 1e-6 * chord):
-                self._length_scale = scale
-                self._length_calibrated = True
+                self._confirm(
+                    scale, "a straight edge's length equals the distance between its end points"
+                )
                 return
 
     # 3DEXPERIENCE typed measurables
@@ -484,7 +683,8 @@ class CellDescriber:
             except Exception:
                 return None
         try:
-            service = self.conn.editor_service("MeasurableService")
+            getter = getattr(self.measurer, "_service", None)
+            service = getter() if getter else self.conn.editor_service("MeasurableService")
         except Exception:
             return None
         named = False
@@ -695,7 +895,8 @@ class CellDescriber:
 
     def face_box(self, value: Any) -> dict[str, Any] | None:
         """Vertex box of one face: select the face cell, search its vertices,
-        measure each. Exact for planar faces. UNVALIDATED LIVE."""
+        measure each. Exact for planar faces. UNVALIDATED LIVE (not in the
+        R428 SP6 smoke run of 2026-11-10); detail='full' / include_bbox only."""
         if value is None:
             return None
         refs: list[Any] = []
@@ -747,6 +948,26 @@ _UNIT_WARNING = (
     "length_mm / radius_mm were converted from metres like the field-confirmed area and "
     "volume; no straight edge was available to confirm the unit."
 )
+_UNIT_WARNING_3DX = (
+    "length_mm / radius_mm were read as mm, the unit confirmed live on 3DEXPERIENCE R428 "
+    "SP6, but could not be cross-checked on this body (no straight edge between two of "
+    "its vertices): on another release they could be off by a factor of 1000. Compare "
+    "one with catia_measure_distance before relying on them."
+)
+
+
+def _unit_warning(conn: Any) -> str:
+    return _UNIT_WARNING_3DX if conn.is_3dx else _UNIT_WARNING
+
+
+def _corrected_warning(describer: CellDescriber) -> str:
+    unit = "mm" if describer.length_scale == 1.0 else "metres"
+    assumed = "mm" if describer.default_length_scale == 1.0 else "metres"
+    return (
+        f"This CATIA returns raw lengths and radii in {unit}, not the {assumed} assumed for "
+        "this platform: length_mm / radius_mm were converted with the unit found by "
+        f"cross-checking against vertex coordinates ({describer.length_unit_basis})."
+    )
 
 
 def _public_cell(record: CellRecord) -> dict[str, Any]:
@@ -769,11 +990,17 @@ def list_cells(
     *,
     geometry: bool = True,
     bbox: bool = False,
+    features: bool = True,
 ) -> dict[str, Any]:
     """Enumerate the cells of a body's final shape and issue a token for
     each. Returns {"cells": [...], "records": [...], "generation", "info",
-    "normals", "warnings"}. Geometry is measured once per (body, kind,
-    generation) and reused by later calls."""
+    "normals", "warnings", "timing"}. Geometry is measured once per (body,
+    kind, generation) and reused by later calls.
+
+    `features=False` skips reading each cell's generic name (the owning
+    feature; one COM read per cell) and `bbox=False` the per-cell boxes:
+    the tools' detail='basic'. `timing` says where the call spent its time
+    (milliseconds per phase, and how many measure-service calls)."""
     if kind not in KINDS:
         raise InvalidArgument(f"Unknown topology kind '{kind}'.")
     reg = registry(conn)
@@ -781,6 +1008,28 @@ def list_cells(
     body_name = _body_name(body)
     generation = reg.generation(key)
     warnings: list[str] = []
+    started = time.perf_counter()
+    timing: dict[str, Any] = {"kind": "topology_timing", "cells": 0, "cached": False}
+    counters_before = dict(getattr(measurer, "counters", None) or {})
+
+    def lap(phase: str, since: float) -> float:
+        now = time.perf_counter()
+        timing[phase] = round(timing.get(phase, 0.0) + (now - since) * 1000.0, 1)
+        return now
+
+    def finish_timing(describer: Any) -> dict[str, Any]:
+        timing["total_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        counters = getattr(measurer, "counters", None) or {}
+        calls = {
+            name: counters.get(name, 0) - counters_before.get(name, 0)
+            for name in sorted(counters)
+            if counters.get(name, 0) != counters_before.get(name, 0)
+        }
+        if calls:
+            timing["measure_calls"] = calls
+        if kind != "Vertex" and geometry:
+            timing["length_unit"] = describer.unit_report()
+        return timing
 
     describer = getattr(measurer, "_cell_describer", None)
     if not isinstance(describer, CellDescriber) or describer.measurer is not measurer:
@@ -791,8 +1040,10 @@ def list_cells(
             pass
 
     raw: list[tuple[Any, Any, str | None]] = []
+    mark = time.perf_counter()
     with preserved_selection(conn.hso) as sel:
         info = search_cells(sel, body, kind, is_3dx=conn.is_3dx)
+        mark = lap("search_ms", mark)
         fingerprint = body_fingerprint(body)
         previous = reg.listing(key, body_name, kind)
         if (
@@ -815,21 +1066,31 @@ def list_cells(
             and previous.count == info.count
             and (previous.geometry or not geometry)
             and (previous.bbox or not bbox)
+            and (previous.features or not features)
         )
         if not reuse:
+            # The selected object is only needed for a face box, the generic
+            # name only for the owning feature: neither is read otherwise.
             for i in range(1, info.count + 1):
                 item = sel.Item(i)
                 ref = item.Reference
-                raw.append((ref, safe_get(item, "Value"), _brep_name(ref)))
+                raw.append((
+                    ref,
+                    safe_get(item, "Value") if bbox and kind == "Face" else None,
+                    _brep_name(ref) if features else None,
+                ))
+            mark = lap("enumerate_ms", mark)
     if info.note:
         warnings.append(info.note)
+    timing["cells"] = info.count
 
     if reuse:
         records = [reg.record(token) for token in previous.tokens]
         records = [r for r in records if r is not None]
         if len(records) == previous.count:
-            if geometry and previous.unverified_scale is not None and not conn.is_3dx:
-                warnings.append(_UNIT_WARNING)
+            if geometry and previous.unverified_scale is not None:
+                warnings.append(_unit_warning(conn))
+            timing["cached"] = True
             return {
                 "cells": [_public_cell(r) for r in records],
                 "records": records,
@@ -837,42 +1098,55 @@ def list_cells(
                 "info": info,
                 "normals": previous.normals,
                 "warnings": warnings,
+                "timing": finish_timing(describer),
             }
         # Some tokens were pruned from the table: enumerate again.
         reg.forget(key, body_name, kind)
-        return list_cells(conn, measurer, part, body, kind, geometry=geometry, bbox=bbox)
+        return list_cells(
+            conn, measurer, part, body, kind, geometry=geometry, bbox=bbox, features=features
+        )
 
     describer.start_listing()
     descriptors: list[dict[str, Any]] = []
-    for position, (ref, value, _) in enumerate(raw):
-        d: dict[str, Any] = {}
-        if geometry and position < MAX_DESCRIBED:
-            d = describer._describe(kind, ref)
-            if bbox:
-                if kind == "Face":
-                    box = describer.face_box(value)
-                elif kind == "Edge" and "start_mm" in d:
-                    box = _box([d["start_mm"], d["centroid_mm"], d["end_mm"]])
-                    if box and d.get("type") != "line":
-                        box["approximate"] = True
-                else:
-                    box = None
-                if box:
-                    d["bbox_mm"] = box
-        descriptors.append(d)
-    # The raw length unit (CATIA V5: metres, or already mm) is confirmed on
-    # a straight edge. An edge listing meets one while describing; a face
-    # listing with radii looks for one among the body's edges. Either way
-    # every cell is converted with the unit known AFTER the whole listing,
-    # so the order of the cells does not change their values.
-    if (
-        geometry
-        and kind == "Face"
-        and not conn.is_3dx
-        and not describer.length_unit_verified
-        and any(_RAW in d for d in descriptors)
-    ):
-        describer.calibrate_from_body_edges_v5(body)
+    scope = getattr(measurer, "service_scope", None)
+    with scope() if scope is not None else _no_scope():
+        mark = time.perf_counter()
+        for position, (ref, value, _) in enumerate(raw):
+            d: dict[str, Any] = {}
+            if geometry and position < MAX_DESCRIBED:
+                d = describer._describe(kind, ref)
+                if bbox:
+                    if kind == "Face":
+                        box = describer.face_box(value)
+                    elif kind == "Edge" and "start_mm" in d:
+                        box = _box([d["start_mm"], d["centroid_mm"], d["end_mm"]])
+                        if box and d.get("type") != "line":
+                            box["approximate"] = True
+                    else:
+                        box = None
+                    if box:
+                        d["bbox_mm"] = box
+            descriptors.append(d)
+        mark = lap("describe_ms", mark)
+        # The raw length unit (metres, or already mm) is never taken on
+        # trust: it is confirmed on a straight edge's own end points when
+        # the measurable gives them (CATIA V5), else against the body's
+        # vertices (3DEXPERIENCE R428 gives no end points). Either way
+        # every cell is converted with the unit known AFTER the whole
+        # listing, so the order of the cells does not change their values.
+        if (
+            geometry
+            and kind != "Vertex"
+            and not describer.length_unit_verified
+            and any(_RAW in d for d in descriptors)
+        ):
+            describer.calibrate_from_body(body, kind, descriptors)
+            mark = lap("unit_check_ms", mark)
+    # A contradiction of the live-confirmed 3DEXPERIENCE unit is announced.
+    # On CATIA V5 the metres default was never more than an assumption, so
+    # finding mm there is the check doing its job: timing.length_unit says it.
+    if conn.is_3dx and describer.length_unit_corrected and any(_RAW in d for d in descriptors):
+        warnings.append(_corrected_warning(describer))
     descriptors = [describer.finalize(d) for d in descriptors]
     if geometry and len(raw) > MAX_DESCRIBED:
         warnings.append(
@@ -887,6 +1161,7 @@ def list_cells(
                 cog = [float(v) for v in measurer.cog_mm(part, body)]
             except Exception:
                 cog = None
+            mark = lap("orient_ms", mark)
         normals = _orient_normals(descriptors, cog)
         if normals == "unoriented" and any("normal" in d for d in descriptors):
             warnings.append(
@@ -900,8 +1175,7 @@ def list_cells(
         and any("length_mm" in d or "radius_mm" in d for d in descriptors)
     ):
         unverified_scale = describer.length_scale
-        if not conn.is_3dx:
-            warnings.append(_UNIT_WARNING)
+        warnings.append(_unit_warning(conn))
 
     records = [
         CellRecord(
@@ -931,6 +1205,7 @@ def list_cells(
             bbox=bbox,
             info=info,
             normals=normals,
+            features=features,
             unverified_scale=unverified_scale,
         ),
         records,
@@ -942,7 +1217,16 @@ def list_cells(
         "info": info,
         "normals": normals,
         "warnings": warnings,
+        "timing": finish_timing(describer),
     }
+
+
+class _no_scope:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc: object) -> None:
+        return None
 
 
 # ── filters (pure) ──
@@ -1159,15 +1443,47 @@ def descriptor_matches(
     return compared_position and compared_size
 
 
-def _stale(message: str, given: str, kind: str, generation: int) -> StaleTopologyToken:
+_LISTER_FILTERS = {
+    "Face": "type, feature, direction, near_point, radius_mm, min_size / max_size, pick, "
+    "sort_by + limit; e.g. the top face is type='plane', direction='+z', sort_by='z', "
+    "descending=true, limit=1",
+    "Edge": "type, feature, direction, near_point, radius_mm, min_size / max_size, pick, "
+    "sort_by + limit; e.g. the vertical edges are type='line', direction='z'",
+    "Vertex": "near_point, max_distance_mm, sort_by + limit",
+}
+
+
+def _stale(
+    message: str, given: str, kind: str, generation: int, listed_generation: int | None = None
+) -> StaleTopologyToken:
+    """STALE_TOPOLOGY_TOKEN, raised before anything is created. Confirmed
+    live on R428 SP6 (2026-11-10): a fillet on an 'Edge.1' listed at
+    generation 2 was refused at generation 4, with nothing changed."""
     lister = {"Face": "catia_list_faces", "Edge": "catia_list_edges", "Vertex": "catia_list_vertices"}[kind]
+    behind = None
+    if listed_generation is not None and generation > listed_generation:
+        behind = generation - listed_generation
+    lag = (
+        f" It is {behind} generation(s) behind: the solid changed {behind} time(s) since "
+        "the listing, so its index may now name another cell."
+        if behind
+        else ""
+    )
     error = StaleTopologyToken(
-        f"Topology reference '{given}' is stale: {message}. Nothing was changed. Call "
-        f"{lister} again and use a current token, or pass rebind='by_descriptor' to "
-        "re-find the same cell by its recorded geometry.",
+        f"Topology reference '{given}' is stale: {message}.{lag} Nothing was changed. Call "
+        f"{lister} again and use a current token (its filters select the same cell again "
+        f"without guessing an index: {_LISTER_FILTERS[kind]}), or pass "
+        "rebind='by_descriptor' to re-find the same cell by its recorded geometry.",
         modified=False,
     )
-    error.data = {"current_topology_generation": generation, "next_actions": [lister]}
+    error.data = {
+        "current_topology_generation": generation,
+        "next_actions": [lister],
+        "lister_filters": _LISTER_FILTERS[kind],
+    }
+    if listed_generation is not None:
+        error.data["listed_topology_generation"] = listed_generation
+        error.data["generations_behind"] = behind or 0
     return error
 
 
@@ -1218,7 +1534,9 @@ def _rebind(
     body = _find_body(part, record.body)
     if body is None:
         raise _stale(f"body '{record.body}' no longer exists", given, record.kind, generation)
-    listed = list_cells(conn, measurer, part, body, record.kind, geometry=True)
+    listed = list_cells(
+        conn, measurer, part, body, record.kind, geometry=True, features=bool(record.brep)
+    )
     matches = [
         r for r in listed["records"]
         if descriptor_matches(record.descriptor, r.descriptor, tolerance_mm=tolerance_mm)
@@ -1318,6 +1636,7 @@ def resolve(
                 raise _stale(
                     f"it was listed at topology generation {listing.generation} and the "
                     f"solid has changed since (generation {generation})", given, kind, generation,
+                    listing.generation,
                 )
             record = reg.record(listing.tokens[index - 1])
         if record is None:
@@ -1364,7 +1683,7 @@ def resolve(
     if ref is None:
         if rebind == "by_descriptor":
             return _rebind(conn, part, measurer, record, given, reason or "stale", tolerance_mm)
-        raise _stale(reason or "stale", given, kind, generation)
+        raise _stale(reason or "stale", given, kind, generation, record.generation)
     return Resolved(
         ref=ref,
         kind=kind,

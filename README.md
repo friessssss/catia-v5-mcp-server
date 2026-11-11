@@ -19,14 +19,36 @@ undo its mistakes.
 
 ![Repository traffic](traffic/chart.png)
 
-> **0.4.0 status.** 0.4.0 is a large overhaul (runtime, perception, topology
-> tokens, drawing text, assemblies, platform web services). It passes the
-> offline test suite, which runs against COM doubles and an in-memory mock.
-> **None of the 0.4.0 changes has been validated on live 3DEXPERIENCE or V5
-> yet.** The last live-validated state is the 0.3.0 smoke test on
-> 3DEXPERIENCE R428 SP6. The live checklist is
-> [docs/TESTING-3DX.md](docs/TESTING-3DX.md); what is unvalidated is listed
-> per area in the [changelog](CHANGELOG.md).
+> **0.4.x status.** 0.4.0 is a large overhaul (runtime, perception, topology
+> tokens, drawing text, assemblies, platform web services). It had its
+> **first live run on 3DEXPERIENCE R428 SP6 on 2026-11-10**: the smoke test
+> through the HTTP service gave 59 PASS and 5 FAIL (plus 3 rows that need
+> eyes and 2 expected skips). Three of the five
+> failures were mistakes of the test script; the real ones (edge lengths and
+> radii 1000 times too large, a text-name lookup) are fixed in 0.4.1, and
+> the slow first face listing is instrumented and trimmed but its cause is
+> not yet known. **0.4.1 has not been re-run live yet**. V5 and the
+> platform web services have not been run live at all. What is confirmed and
+> what is not: [docs/3dexperience.md](docs/3dexperience.md) and the
+> [changelog](CHANGELOG.md); the re-test sheet is
+> [docs/TESTING-3DX.md](docs/TESTING-3DX.md).
+
+### Measured on R428 SP6
+
+Through the HTTP service, 2026-11-10 (`scripts/bench_latency.py` and the
+smoke run; timings depend on the machine and the session):
+
+| Call | Time |
+|------|------|
+| `catia_status` | 67 ms |
+| `catia_get_model_state` | 142 ms |
+| `catia_list_features` | 52 ms |
+| `catia_screenshot` (image returned) | 261 ms |
+| 20-line sketch as 20 single calls | 1216 ms |
+| the same as one `catia_sketch_draw` | 286 ms (4.3x faster) |
+| the same as one `catia_batch` | 716 ms (1.7x faster) |
+| `catia_new_part` (3D Shape created in the database session) | 38 s |
+| first `catia_list_faces` on a new solid (0.4.0) | 8 s |
 
 ## What it does
 
@@ -154,8 +176,10 @@ a standalone 3D Shape); other releases are not yet validated. Run
 `python scripts/live_smoke_test.py` on your machine (it builds and measures
 a throw-away part, saves nothing; add `--plm-type 3DShape` without the 3D
 Part licence) and report the JSON it writes, together with `catia_diagnose`
-output. That result is for 0.3.0: the 0.4.0 changes have not been run
-against live CATIA yet ([docs/TESTING-3DX.md](docs/TESTING-3DX.md)). When a tool reports `UNSUPPORTED_CAPABILITY`, `catia_inspect_api`
+output. That result is for 0.3.0. 0.4.0 had its first live run on the same
+release on 2026-11-10 (59 PASS, 5 FAIL of which 3 were the script's own; see
+the status note at the top); the 0.4.1 fixes are waiting for the re-test in
+[docs/TESTING-3DX.md](docs/TESTING-3DX.md). When a tool reports `UNSUPPORTED_CAPABILITY`, `catia_inspect_api`
 shows what your release exposes.
 
 ## 3DEXPERIENCE platform web services

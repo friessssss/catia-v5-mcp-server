@@ -43,7 +43,9 @@ Work in small steps and check each one before the next.
    A tool returning ok=true means the call went through, not that the
    geometry is what you wanted.
 5. Wrong result: `catia_undo`, then retry differently. Do not stack fixes
-   on a broken step. Undo is verified by a structural fingerprint:
+   on a broken step. Undo is verified by a structural fingerprint
+   (confirmed live on R428 SP6 (2026-11-10): undo and redo of a point came
+   back verified, naming it in features_removed / features_added):
    `changed: true` proves the step; `changed: null` (code NO_EFFECT) means
    no change was SEEN, not that nothing was undone (text formatting,
    feature activation, colour are outside the fingerprint, see
@@ -162,6 +164,28 @@ the current solid. They are positions in that list, so:
 - Any feature that changes the shape renumbers them. List again
   (`catia_list_faces`, `catia_list_edges`) after every such step and never
   reuse an index taken before it.
+- The listings return tokens (face:..., edge:...) bound to the topology
+  generation they were listed at. A token or a Face.N / Edge.N name from
+  before the last shape change is refused with STALE_TOPOLOGY_TOKEN and
+  nothing is changed (confirmed live on R428 SP6 (2026-11-10): an edge
+  listed before a pocket and a pattern was refused by `catia_fillet`). List
+  again, or pass rebind="by_descriptor" to re-find the cell by its
+  recorded geometry (not yet exercised live).
+- The first listing after the solid changed is the slow one (8 s for the
+  six faces of a block on R428 SP6 with 0.4.0; later listings 1 to 2 s).
+  The default `detail="basic"` returns token, type, area or length,
+  centroid, normal / axis and radius; pass `detail="full"` only when you
+  need `feature`, `related_features` or `bbox_mm`. `diagnostics` holds a
+  `topology_timing` entry saying where the time went.
+- On R428 an edge has no `start_mm`, `end_mm` or `centroid_mm`: choose
+  edges by `type`, `direction` and `length_mm`. Lengths and radii are mm
+  (0.4.0 listed them 1000 times too large on 3DEXPERIENCE); they are
+  cross-checked against the body's vertices and a listing that could not
+  be checked says so in `warnings`.
+- A STALE_TOPOLOGY_TOKEN error carries `generations_behind` and
+  `lister_filters`. FEATURE_NO_EFFECT and WRONG_GEOMETRY_EFFECT leave the
+  feature in the tree: `effects.modified` is true, `data.feature` names it,
+  remove it with `catia_delete_feature`.
 - On 3DEXPERIENCE R428 (live) the search must start from the BODY. From
   the last feature it returns only the cells that feature created (2 faces
   for a Hole) or nothing (a boolean). The server's tools already do this;
@@ -204,30 +228,78 @@ a parameter.""",
     },
     "drawing_text": {
         "title": "DrawingText: assigning Text wipes formatting; substring positions are 1-based",
-        "summary": "Two live-verified rules for texts and table cells; snapshot and replay, or use the text tools.",
+        "summary": (
+            "Rules for texts and table cells confirmed live on R428 SP6: 1-based positions, "
+            "Text wipes substring formatting, enum values, catParagraph, text names."
+        ),
         "body": """\
-Two rules, both verified on a live 3DEXPERIENCE session by a field user:
+Everything here was confirmed live on R428 SP6 (2026-11-10) with
+scripts/probe_drawing_text.py (set, read back, and an operator looking at
+the drawing), unless a line says otherwise.
 
 1. Assigning `DrawingText.Text` wipes every substring property of that
-   text: frames, colours, fonts, bold. Before changing the content,
+   text: bold, italic, frames on a run (catBorder), size, character ratio,
+   spacing, kerning. It happens even when the SAME content is assigned.
+   The whole-text properties survive: `FrameType`, anchor, angle, position,
+   font name and the whole-text font size. Before changing the content,
    snapshot the substring parameters (`GetParameterOnSubString` for each
    property over each run), assign the text, then replay them with
    `SetParameterOnSubString`. Or use the server's text tools
-   (`catia_drawing_edit_text`, the flag / datum / FCF tools), which are
-   built to snapshot and replay for you.
+   (`catia_drawing_edit_text`, `catia_drawing_format_text`, the flag /
+   datum / FCF tools), which snapshot and replay for you.
 
 2. `SetParameterOnSubString` / `GetParameterOnSubString` positions are
-   1-based: the first character is 1, not 0. `start=0, length=0` addresses
-   the whole text. A 0-based start puts a frame one character early.
+   1-based: the first character is 1, not 0. Setting (start=3, length=2) on
+   "ABCDEFGHIJ" framed "CD". A 0-based start puts a frame one character
+   early.
+   - start=0 addresses the whole text whatever the length: (0, 1) changed
+     every character, exactly like (0, 0). Never use 0 for "the first
+     character".
+   - A set that starts past the end is ignored without an error.
+   - A read one position past the end mirrors the last character, and a
+     read at 0 answers for the whole text (0 or -1 when the characters
+     differ).
+     Do not find the text length by reading until a value changes.
+
+3. `catParagraph` is not a harmless flag: setting it on a range inserts a
+   line break after that range ("ABCDEFGHIJ" became "ABCD" / "EFGHIJ").
+   `catAlignment` then read back on the whole first line, not on the range
+   it was set on. `catPlain` does not hold a value (set 1, reads 0). Leave
+   these three alone unless a line break is what you want.
+
+4. A new text is named 'Text 1', 'Text 2' on R428 (a space; V5 names them
+   'Text.1'). Never assume the name: `catia_drawing_add_text` returns it in
+   data.name, `catia_drawing_read` lists them.
+
+Values (public automation constants, read from the R428 type library):
+
+- CatTextProperty: catBold 0, catItalic 1, catUnderline 2, catOverline 3,
+  catStrikethrough 4, catSubscript 5, catSuperscript 6, catFontSize 7,
+  catParagraph 8, catPlain 9, catColor 10, catFontName 11, catBorder 12,
+  catAlignment 13, catCharRatio 14, catCharSpacing 15, catKerning 16.
+- CatTextFrameType: catNone 0, catRectangle 1, catSquare 2, catCircle 3,
+  catScoredCircle 4, catDiamond 5, catTriangle 6, catRightFlag 7,
+  catLeftFlag 8, catBothFlag 9, catOblong 10, catEllipse 11, catCustom 12.
+- A frame on a run is catBorder (12) with a CatTextFrameType value; a
+  frame around the whole text is the `FrameType` property.
+- catFontSize on a substring is in thousandths of a millimetre: a 3.5 mm
+  text reads 3500, a 7 mm text 7000. `GetFontSize` / `SetFontSize` use mm.
+- catCharRatio reads 100 by default (presumably percent).
+- catColor reads 255 by default; which packing of red, green and blue the
+  integer uses is not yet known (setting 1 was ignored). The probe now
+  tests the candidates; until then set colours in the UI.
+- Setting superscript cleared a subscript set just before; underline did
+  not hold once overline and strikethrough were set after it (which of the
+  two cleared it was not isolated). Each of them round-trips alone.
 
 Consequences for scripts:
 
 - Never "fix a typo" with `text.Text = text.Text.replace(...)` on a
-  formatted note: the frame around a flag number or a coloured word is gone
+  formatted note: the frame around a flag number or a bold word is gone
   afterwards, with no error.
 - To frame characters 5 to 7 of a text: start=5, length=3.
 - Table cells are DrawingText objects too (`table.GetCellObject(row,
-  column)`): the same two rules apply.
+  column)`): the same rules are expected to apply (not probed in a table).
 - After writing, read the parameters back; do not trust the absence of an
   exception.""",
     },
@@ -339,8 +411,11 @@ Check any other angle against a known one before relying on its unit.""",
 8. Wrong? `catia_undo`, check `changed` is true (null = not verified:
    re-read the model before another undo), redo the step.
 
-For many entities at once, one `catia_run_python` script (or a batch call)
-is faster than one tool call per line.""",
+For many entities at once use `catia_sketch_draw` (one call for a whole
+profile) or `catia_batch`. Measured on R428 SP6 for a 20-line sketch: 20
+single calls 1216 ms, one `catia_sketch_draw` 286 ms (4.3x faster), one
+`catia_batch` 716 ms (1.7x). `catia_new_part` itself took 38 s there (the
+3D Shape is created in the database session): say so before calling it.""",
     },
     "recipe_drawing_annotate": {
         "title": "Recipe: annotate an existing drawing",

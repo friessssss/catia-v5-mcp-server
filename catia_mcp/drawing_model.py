@@ -11,6 +11,7 @@ Stable API (other modules import these names):
     DIM_FRAMES, DIM_FRAME_ALIASES, DIM_FRAME_NAMES, dim_frame_code, dim_frame_name
     TEXT_FRAMES, TEXT_FRAME_ALIASES, TEXT_FRAME_NAMES, text_frame_code, text_frame_name
     DIM_TYPES, DIM_KINDS, dim_kind
+    name_key, match_name
     PAPER_SIZE_NAMES, ORIENTATION_NAMES, PROJECTION_NAMES
     GDT_SYMBOLS
     view_axis, sheet_to_view, view_to_sheet
@@ -35,11 +36,17 @@ DIM_FRAME_NAMES: dict[int, str] = {code: name for name, code in DIM_FRAMES.items
 
 # ── text frames (DrawingText.FrameType, CatTextFrameType) ──
 # A DIFFERENT enum from the dimension frames: 5 is a diamond here.
-# FIELD-PROVEN on R428 SP6 (field report 2026-11-03/04): 3 circle (balloons,
-# texts named "Balloon.N"), 5 diamond (marking flags), 1 rectangle (datum
-# feature symbols, texts named "Datum Feature.N"). 0 = none. Other
-# CatTextFrameType members are left out until verified.
-TEXT_FRAMES: dict[str, int] = {"none": 0, "rectangle": 1, "circle": 3, "diamond": 5}
+# The VALUES are those of the R428 SP6 type library, confirmed live on
+# 2026-11-10 (catNone 0 ... catCustom 12). SEEN on a sheet (field report
+# 2026-11-03/04): 3 circle (balloons, texts named "Balloon.N"), 5 diamond
+# (marking flags), 1 rectangle (datum feature symbols, texts named
+# "Datum Feature.N"; also the catBorder frame of a character range). The
+# other shapes carry the type library's name but were not looked at.
+TEXT_FRAMES: dict[str, int] = {
+    "none": 0, "rectangle": 1, "square": 2, "circle": 3, "scored_circle": 4, "diamond": 5,
+    "triangle": 6, "right_flag": 7, "left_flag": 8, "both_flag": 9, "oblong": 10,
+    "ellipse": 11, "custom": 12,
+}
 TEXT_FRAME_ALIASES: dict[str, str] = {"balloon": "circle", "flag": "diamond", "datum": "rectangle"}
 TEXT_FRAME_NAMES: dict[int, str] = {code: name for name, code in TEXT_FRAMES.items()}
 
@@ -91,6 +98,35 @@ def _name(code: Any, names: dict[int, str]) -> str | None:
     return names.get(number, f"unknown({number})")
 
 
+# ── names ──
+
+_NAME_SEPARATORS = str.maketrans({".": " ", "_": " "})
+
+
+def name_key(name: Any) -> str:
+    """A name as compared loosely: case ignored, '.', ' ' and '_' equivalent.
+    R428 names a new text 'Text 1' where V5 (and most callers) say 'Text.1'
+    (confirmed live on R428 SP6, 2026-11-10)."""
+    return str(name).translate(_NAME_SEPARATORS).casefold()
+
+
+def match_name(names: list[str], wanted: Any) -> tuple[int | None, list[str]]:
+    """(0-based index of the item `wanted` names, candidates).
+
+    An exact match always wins (the first one). Otherwise a UNIQUE match by
+    name_key. (None, []) = no such name; (None, [several]) = ambiguous: the
+    caller raises AMBIGUOUS_TARGET with the candidates."""
+    wanted = str(wanted)
+    for index, name in enumerate(names):
+        if name == wanted:
+            return index, [name]
+    key = name_key(wanted)
+    loose = [index for index, name in enumerate(names) if name_key(name) == key]
+    if len(loose) == 1:
+        return loose[0], [names[loose[0]]]
+    return None, [names[index] for index in loose]
+
+
 def dim_frame_code(name: str) -> int:
     """ValueFrame code for 'none' | 'circle' | 'square' | 'rectangle' | 'basic'."""
     return _lookup(name, DIM_FRAMES, DIM_FRAME_ALIASES, "dimension frame")
@@ -101,8 +137,8 @@ def dim_frame_name(code: Any) -> str | None:
 
 
 def text_frame_code(name: str) -> int:
-    """FrameType code for 'none' | 'rectangle' | 'circle' | 'diamond' (or
-    'balloon', 'flag', 'datum')."""
+    """FrameType code for a CatTextFrameType name ('none', 'rectangle',
+    'circle', 'diamond', 'triangle', ...) or 'balloon', 'flag', 'datum'."""
     return _lookup(name, TEXT_FRAMES, TEXT_FRAME_ALIASES, "text frame")
 
 

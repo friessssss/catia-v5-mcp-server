@@ -29,6 +29,7 @@ from catia_mcp.measure import (
     M2_TO_MM2,
     M3_TO_MM3,
     M_TO_MM,
+    RAW_LENGTH_TO_MM_3DX,
     UNIT_NOTE_3DX,
     Measurer,
     bodies_with_solid,
@@ -37,6 +38,7 @@ from catia_mcp.measure import (
     box_dims,
     empty_body_hint,
     inertia_cog_to_mm,
+    perimeter_scale,
     significant,
 )
 from catia_mcp.references import body_by_name, find_element, search_final_topology
@@ -87,6 +89,8 @@ _ELEMENT_DESCRIPTION = (
 # results are therefore converted to mm-based units here, at the server
 # boundary, so agents always see consistent mm/mm2/mm3 values.
 _M_TO_MM = M_TO_MM
+# Result key holding a raw face perimeter until its unit is decided.
+_RAW_PERIMETER = "_perimeter_raw"
 _M2_TO_MM2 = M2_TO_MM2
 _M3_TO_MM3 = M3_TO_MM3
 
@@ -971,17 +975,23 @@ class MeasurementTools:
 
     @staticmethod
     def _radius_mm(raw: float, length_mm: float | None) -> tuple[float, str]:
-        """Radius in mm from a raw 3DEXPERIENCE value. A full circle's edge
-        length decides between metres and millimetres; otherwise metres are
-        assumed, like the other scalar measures."""
+        """Radius in mm from a raw 3DEXPERIENCE value.
+
+        Confirmed live on R428 SP6 (2026-11-10): the cylinder measurable
+        returned 4 for a 4 mm pocket wall, i.e. mm, as the curve length
+        does; release 0.4.0 multiplied both by 1000. A full circle's edge
+        length (already converted to mm) still decides when it is there,
+        which keeps the radius in step with the length whatever the
+        release; otherwise the live-confirmed mm is used and the basis says
+        that nothing on this element cross-checked it."""
         if length_mm:
-            for scale, unit in ((M_TO_MM, "m"), (1.0, "mm")):
+            for scale, unit in ((RAW_LENGTH_TO_MM_3DX, "mm"), (M_TO_MM, "m")):
                 circumference = 2 * math.pi * raw * scale
                 if abs(circumference - length_mm) <= 0.01 * length_mm:
                     return raw * scale, f"raw {unit}; agrees with the edge length (full circle)"
-        return raw * M_TO_MM, (
-            "raw assumed m like area and volume; NOT field-verified (no full-circle "
-            "length to cross-check)"
+        return raw * RAW_LENGTH_TO_MM_3DX, (
+            "raw read as mm (confirmed live on R428 SP6, 2026-11-10); not cross-checked "
+            "on this element (no full-circle length)"
         )
 
     def _measure_element_3dx(self, ref: Any, result: dict[str, Any]) -> None:
@@ -994,7 +1004,9 @@ class MeasurementTools:
         for kind, label, scale in (
             ("volume", "volume_mm3", M3_TO_MM3),
             ("surface", "area_mm2", M2_TO_MM2),
-            ("curve", "length_mm", M_TO_MM),
+            # Raw mm, not metres: confirmed live on R428 SP6 (2026-11-10),
+            # where GetLength gave 60 / 100 / 40 for the block's edges.
+            ("curve", "length_mm", RAW_LENGTH_TO_MM_3DX),
         ):
             try:
                 measurable = self.measure.measurable_3dx(ref, kind)
@@ -1003,14 +1015,17 @@ class MeasurementTools:
             except Exception:
                 continue
         # Perimeter and centre of gravity: members of the surface / volume
-        # measurables per the R428 type information (GetCOfG); GetPerimeter
-        # is the V5 name. UNVERIFIED live for faces.
+        # measurables (GetPerimeter, GetCOfG). Confirmed live on R428 SP6
+        # (2026-11-10) for planar faces: the perimeter is raw mm (320 for
+        # the 100 x 60 face; 0.4.0 reported 320000). The raw value is kept
+        # for _measure_element, which converts it once it knows whether the
+        # face is planar (then the area cross-checks the unit).
         surface = measurables.get("surface")
         if surface is not None:
             try:
-                perimeter = self.measure.scalar(surface, ("GetPerimeter", "Perimeter")) * M_TO_MM
+                perimeter = self.measure.scalar(surface, ("GetPerimeter", "Perimeter"))
                 if math.isfinite(perimeter) and perimeter > 0:
-                    result["perimeter_mm"] = round(perimeter, 4)
+                    result[_RAW_PERIMETER] = perimeter
             except Exception:
                 pass
         for kind in ("volume", "surface", "curve"):
@@ -1088,6 +1103,27 @@ class MeasurementTools:
             }
         except Exception:
             pass
+        raw_perimeter = result.pop(_RAW_PERIMETER, None)
+        if raw_perimeter is not None:
+            planar = (result.get("orientation") or {}).get("kind") == "plane"
+            if planar:
+                scale, basis = perimeter_scale(
+                    raw_perimeter, result.get("area_mm2"), RAW_LENGTH_TO_MM_3DX
+                )
+            else:
+                scale, basis = RAW_LENGTH_TO_MM_3DX, (
+                    "raw read as mm (confirmed live on R428 SP6, 2026-11-10); not "
+                    "cross-checked (only a planar face's area bounds its perimeter)"
+                )
+            result["perimeter_mm"] = round(raw_perimeter * scale, 4)
+            result["perimeter_unit_basis"] = basis
+            if scale != RAW_LENGTH_TO_MM_3DX:
+                self._warnings.append(
+                    "The raw perimeter is in metres on this installation, not the mm "
+                    "confirmed on R428 SP6: it was converted by cross-checking the face area. "
+                    "length_mm and radius_mm of single elements are NOT cross-checked and may "
+                    "be 1000 times too small here."
+                )
         if not set(result) - {"element", "units_note"}:
             raise CATIAToolError(
                 f"No measure applies to '{name}' through the automation API (tried "

@@ -23,14 +23,77 @@ passes there, and report what fails.
 CATIA V5 behavior is unchanged, with one fix: component positions are now
 read correctly (see the changelog).
 
-**0.4.0 is not validated live.** The paragraph above describes 0.3.0. The
-0.4.0 overhaul changed almost every tool's result shape and added the
-topology tokens, the drawing text layer, model state, dialog handling, the
-assembly rework and the platform web services. All of it passes the offline
-suite; none of it has been run on 3DEXPERIENCE (or V5) yet. Use
-[TESTING-3DX.md](TESTING-3DX.md) to validate it, and treat every statement
-below that is not marked "live" as unconfirmed for 0.4.0. The platform web
-services are a separate layer: [platform.md](platform.md).
+**0.4.0 had its first live run on R428 SP6 on 2026-11-10.** The paragraph
+above describes 0.3.0. `scripts/live_smoke_test.py --drawing --plm-type
+3DShape` through the HTTP service: 59 PASS, 5 FAIL, 3 needing eyes, 2
+expected skips, plus `scripts/probe_drawing_text.py` and
+`scripts/bench_latency.py`. The platform web services
+([platform.md](platform.md)) were not set up and are still untested live.
+
+Confirmed live on R428 SP6 (2026-11-10):
+
+- Attach, `catia_status`, `catia_diagnose`, `catia_get_model_state`
+  (240000 mm3 for the block, fingerprint present), `catia_batch`,
+  `catia_sketch_draw`, `catia_find_tools`, `catia_guide`,
+  `catia_get_ui_state`, `catia_dismiss_dialog` refusing an unknown title,
+  screenshots returned as image content, GSD, parameters, API inspection
+  and search, `catia_run_python`.
+- Topology tokens: a reference listed before the solid changed is refused
+  with `STALE_TOPOLOGY_TOKEN` and nothing is created (the smoke script
+  passed a pre-pocket `Edge.1` to `catia_fillet`; the refusal named the
+  listing generation 2 against the current 4).
+- `catia_boolean` reports `FEATURE_NO_EFFECT` when the added body lies
+  inside the main body (volume unchanged), instead of claiming success.
+- `catia_undo` / `catia_redo` verified by the model fingerprint: the undone
+  point is named in `features_removed`, the redone one in `features_added`.
+- The drawing text rules below, and a 3D Shape still gets no generative
+  view (`UNSUPPORTED_CAPABILITY`, expected).
+
+What that run got wrong, fixed in 0.4.1:
+
+- `length_mm` of edges and `radius_mm` of cylinders were 1000 times too
+  large (a 60 mm edge read 60000, a radius of 4 read 4000). Areas, volumes,
+  centroids and distances were right.
+- The first `catia_list_faces` on a new solid took 8 s for six faces. NOT
+  proven fixed: the listing does less per face now and reports where its
+  time goes (`topology_timing` in `diagnostics`), but the cause of the 8 s
+  could not be found without CATIA.
+- `catia_drawing_format_text` / `catia_drawing_edit_text` did not find a
+  text by the name the smoke script assumed (`Text.1`): R428 names a new
+  text `Text 1`, with a space.
+
+Three of the five FAILs were mistakes of the smoke script itself (a stale
+edge name, a boss that lay inside the block, the hard-coded text name); the
+script now derives its expectations from the geometry. See
+[TESTING-3DX.md](TESTING-3DX.md) for the re-test.
+
+Still not run live: the 0.4.1 fixes themselves, the fillet / boolean / final
+face listing of the corrected smoke flow, `rebind="by_descriptor"`, the
+EYES rows (view orientation, the frame on one word and whether an edit
+keeps it), table cells, the assembly rework, the dialog tools against a
+real blocking dialog, every V5 path of 0.4.0, and the platform web services.
+
+### Measured on R428 SP6
+
+Through the HTTP service, `scripts/bench_latency.py`, 2026-11-10, server
+0.4.0. Timings only; they depend on the machine and the session.
+
+| Call | Time |
+|------|------|
+| `catia_status` | 67 ms mean (p95 87 ms, 10 runs) |
+| `catia_get_model_state` | 142 ms mean (p95 159 ms, 10 runs) |
+| `catia_list_features` | 52 ms mean (p95 63 ms, 10 runs) |
+| `catia_screenshot` (image returned) | 261 ms mean (3 runs) |
+| 20-line sketch, 20 `catia_sketch_line` calls + create + close | 1216 ms (61 ms per line) |
+| the same sketch, one `catia_sketch_draw` | 286 ms (4.3x faster) |
+| the same sketch, one `catia_batch` of 22 steps | 716 ms (1.7x faster) |
+| `catia_new_part` (3D Shape created in the database session) | 38 s (one smoke run) |
+| `catia_list_faces`, first call on a new solid | 8.0 s (one smoke run, 0.4.0) |
+| `catia_list_faces`, later call (14 faces) | 1.7 s (one smoke run) |
+| `catia_list_edges` (12 edges) | 0.95 s (one smoke run) |
+
+The bench now times `catia_new_part` and the first / repeated face and edge
+listings itself, so a regression (or the 0.4.1 improvement) shows.
 
 ## Setup
 
@@ -94,23 +157,65 @@ late-bound COM.
 | `catia_export` | `UNSUPPORTED_CAPABILITY`: `DSYAutomation.chm` documents no file export for database content, and on R428 the compatibility document refuses `ExportData`. Use CATIA's Export command (STEP needs the ST1 licence). Screenshots work. On both platforms an export only succeeds once the file is verified on disk. |
 | Drawings | `catia_new_drawing` creates a Drawing; texts, tables and dimensions keep the V5 API. Generative views use the `DrawingDefineGenView` factory, whose `Define*` functions take the anchor (`iXPos`, `iYpos`) first and `iViewStyle`, `iComputeUpdate`, `iViewProp` (from `GetSessionService("CATDrawingGenService").DrawingGenViewProp`) last. The server reads the signature from the type library and binds arguments **by parameter name**, refusing with the discovered signature before calling when a name is unknown. Front views project product instances: the server passes the product's root occurrence (also for a 3D Shape edited inside a product, which `part_name` can name by the product's title). A standalone 3D Shape is refused with `UNSUPPORTED_CAPABILITY`, because CATIA silently creates no view for it. Face-driven and single-body views are V5-only. Generated (projected) edges are not exposed to automation (live R428: a selection search returns them as the view itself, without a reference), so associative dimensions come only from `catia_drawing_generate_dimensions`. On R428 that generated sketch constraints **and** Pad/Pocket lengths (live: hole depth 20 and block height 40 in a section view, the hole's radius constraint as R4 in the front view). The API has no diameter constraint type, and `DrawingDimension.DimType` is read-only, so a hole shows as R, not Ø. A pasted solid without history generates nothing. |
 
-### Drawing text (0.4.0, relayed from a live session, not reproduced)
+### Drawing text (confirmed live on R428 SP6, 2026-11-10)
 
-Two rules reported from live R428 use shape the 0.4.0 drawing text tools:
+Measured with `scripts/probe_drawing_text.py` on a scratch drawing: every
+set was read back, and the operator said which letters carried the frame.
 
-- Character positions in `SetParameterOnSubString` / `GetParameterOnSubString`
-  are **1-based**. A 0-based start frames the character before the one meant.
-- Assigning `DrawingText.Text` **wipes the character formatting** of the whole
-  text (frames, bold, colour set on a substring).
+- Character positions in `SetParameterOnSubString` /
+  `GetParameterOnSubString` are **1-based**: (start 3, count 2) on
+  `ABCDEFGHIJ` framed `CD`, (2, 2) framed `BC`, (10, 1) framed `J`. A
+  0-based start frames the character before the one meant.
+- **Start 0 is the whole text for any count**: (0, 1) changed every
+  character, exactly like (0, 0).
+- A set that starts past the end is ignored without an error. **A read one
+  position past the end mirrors the last character**, and a read at 0
+  answers for the whole text. (This is what made the first version of the
+  probe print "inconclusive".)
+- Assigning `DrawingText.Text` **wipes the substring properties**, also when
+  the same content is assigned: bold, italic, overline, strikethrough,
+  superscript, font size, border, character ratio, spacing and kerning were
+  all reset. **Whole-text properties survive**: `FrameType`, anchor, angle,
+  position, font name, whole-text font size.
+- **`catParagraph` inserts a line break** after the range it is set on
+  (`ABCDEFGHIJ` became `ABCD` / `EFGHIJ`); `catAlignment` then read back on
+  the whole first line; `catPlain` does not hold a value.
+- `catFontSize` on a substring is in thousandths of a millimetre (3500 for
+  3.5 mm). `catColor` reads 255 by default and ignored a set of 1: its
+  packing is not known yet, the probe now tests candidates.
+- A new text is named `Text 1` (with a space), not `Text.1`.
+
+The enum values, read from the R428 type library (public automation
+constants):
+
+| `CatTextProperty` | | `CatTextFrameType` | |
+|---|---|---|---|
+| catBold | 0 | catNone | 0 |
+| catItalic | 1 | catRectangle | 1 |
+| catUnderline | 2 | catSquare | 2 |
+| catOverline | 3 | catCircle | 3 |
+| catStrikethrough | 4 | catScoredCircle | 4 |
+| catSubscript | 5 | catDiamond | 5 |
+| catSuperscript | 6 | catTriangle | 6 |
+| catFontSize | 7 | catRightFlag | 7 |
+| catParagraph | 8 | catLeftFlag | 8 |
+| catPlain | 9 | catBothFlag | 9 |
+| catColor | 10 | catOblong | 10 |
+| catFontName | 11 | catEllipse | 11 |
+| catBorder | 12 | catCustom | 12 |
+| catAlignment | 13 | | |
+| catCharRatio | 14 | | |
+| catCharSpacing | 15 | | |
+| catKerning | 16 | | |
 
 `catia_drawing_edit_text`, `catia_drawing_set_table_cell` and
 `catia_drawing_link_attribute` therefore snapshot the formatting, write the
 content and replay the formatting, and report lost formatting as a failure.
 `catia_drawing_format_text` addresses a substring or a 1-based range. The
-`CatTextProperty` values are read from the installation's type library; none
-is hard-coded. All of this is tested against doubles that implement the two
-rules above. `scripts/probe_drawing_text.py` checks them on a real
-installation; run it before relying on these tools.
+server still reads the enum values from the installation's type library
+rather than trusting this table. Not yet confirmed live: that the replay
+after an edit puts a frame back on the same word (an EYES row of the smoke
+test), the colour packing, and the same rules inside table cells.
 
 ### Drafting behaviors observed on R428
 
@@ -164,7 +269,10 @@ R428 SP6 the smoke test confirmed the same convention for volume, area and
 coordinates (a 100 × 60 × 40 mm block measures 240000 mm³, its 100 × 60
 face 6000 mm², its bounding box 100/60/40), and `DistanceMinTo` returns mm
 (50 mm and 10 mm on known construction geometry). Results carry a
-`units_note`. On another release, the smoke test settles it: a ratio of 1e9
+`units_note`. The 0.4.0 run of 2026-11-10 found one exception in the
+server, not in CATIA: edge lengths and cylinder radii in the topology
+listings came back 1000 times too large (fixed in 0.4.1; the smoke test
+now checks the block's edges are 40 / 60 / 100 mm and the hole radius 4). On another release, the smoke test settles it: a ratio of 1e9
 or 1e-9 in the report means the convention differs.
 
 ## Discovering the API on your release
@@ -199,7 +307,10 @@ It connects, runs `catia_diagnose`, builds and measures a throw-away part,
 exercises sketches, pads, pockets, patterns, fillets, bodies, booleans,
 topology after a boolean, GSD, distances on known geometry, parameters,
 views, screenshots and API inspection, and writes a JSON report with every
-tool's output. Send that report and the `catia_diagnose` output with your
+tool's output. Expected values are computed from the geometry (volumes,
+face counts, radii) and a failed check says "expected ..., actual ...". At
+the end it asks about the few steps only eyes can confirm and stores the
+answers; the report header names the server version and commit. Send that report and the `catia_diagnose` output with your
 3DEXPERIENCE release when something fails.
 
 ## Sources

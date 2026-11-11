@@ -23,8 +23,11 @@ Field-proven on R428 SP6 (field report 2026-11-03/04) and relied on here:
 Texts also carry their character formatting as runs (catia_mcp.drawing_text:
 1-based GetParameterOnSubString / GetFontName / GetFontSize, one character
 at a time), so a content edit that wiped a frame or a colour is visible in
-a before / after read. UNVERIFIED on R428: the getters themselves and the
-CatTextProperty member names; a text that cannot be scanned says so.
+a before / after read. Confirmed live on R428 SP6 (2026-11-10): the getters
+(per character and whole text), the CatTextProperty member names and values,
+and that positions are 1-based with a line break counting as one. Reading
+WrappingWidth raises there for a text without wrapping: it reads as null.
+A text that cannot be scanned says so.
 Unverified (read defensively, reported as null when unreadable): GetPSText
 prefix/suffix, table x/y following the text convention, rotated views
 (sheet coordinates are not rotation-compensated), the BOM / revision /
@@ -358,10 +361,10 @@ class DrawingReadTools:
             }
         limit = min(self.format_max_chars, self.format_budget)
         try:
-            # With a named table only the properties a reader can name are
-            # scanned (bold ... colour, font): half the COM round trips.
+            # Only the properties a reader can name are scanned (bold ...
+            # colour, font): half the COM round trips.
             table = drawing_text.property_table(text_obj)
-            keys = list(drawing_text.FORMAT_KEYS) if table.named else None
+            keys = list(drawing_text.FORMAT_KEYS)
             fmt = drawing_text.snapshot_format(
                 text_obj, max_chars=limit, reader=reader, read_only=True, table=table, keys=keys
             )
@@ -402,7 +405,8 @@ class DrawingReadTools:
             "frame_code": frame_code,
             "kind": _text_kind(name, content, frame_code),
         }
-        # V5 DrawingText members, unverified on R428: null when unreadable.
+        # AnchorPosition and Angle read live on R428 SP6 (2026-11-10);
+        # WrappingWidth raises there for a text without wrapping: null.
         # Angle is assumed to be in radians like DrawingView.Angle.
         anchor = _int(text, "AnchorPosition")
         angle = _num(text, "Angle", 6)
@@ -595,10 +599,10 @@ class DrawingReadTools:
                 f"{FORMAT_BUDGET_CHARS}-character budget of one call was used up. Read one view "
                 "at a time to see it."
             )
-        if drawing_text.SOURCE_SCAN in self.format_sources:
+        if drawing_text.SOURCE_DEFAULT in self.format_sources:
             warnings.append(
-                "CatTextProperty could not be read from the type library: formatting runs list "
-                "raw 'param_N' property ids instead of names."
+                "CatTextProperty could not be read from the type library of this CATIA: formatting "
+                "was read with the values confirmed on 3DEXPERIENCE R428 SP6."
             )
         title = data["drawing"].get("title") or "drawing"
         return operation_result(

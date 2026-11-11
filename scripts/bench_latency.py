@@ -3,19 +3,30 @@
 "As fast as Fusion" needs a number. This script times, as an MCP client sees
 them (request sent to result received):
 
+  - catia_new_part (the scratch part: on 3DEXPERIENCE this creates content
+    in the database session and is by far the slowest call);
   - cheap reads: catia_status, catia_get_model_state, catia_list_features;
   - catia_screenshot (image returned in the result);
+  - catia_list_faces / catia_list_edges on a 100 x 60 x 40 block: the FIRST
+    listing after the solid changed, then repeated listings;
   - the same 20-line sketch drawn three ways:
       A. 20 separate catia_sketch_line calls (plus create / close),
       B. one catia_sketch_draw call with 20 entities,
       C. one catia_batch call wrapping the 22 single steps.
 
+Measured on R428 SP6 through the HTTP service (2026-11-10, server 0.4.0):
+catia_status 67 ms, catia_get_model_state 142 ms, catia_list_features 52 ms,
+catia_screenshot 261 ms; the 20-line sketch took 1216 ms as single calls,
+286 ms as one catia_sketch_draw (4.3x) and 716 ms as one catia_batch (1.7x).
+The smoke run of the same day saw catia_new_part take 38 s and the first
+catia_list_faces 8 s, which is why both are rows here now.
+
 It prints a table and can write the numbers to JSON. Tools a server build
 does not have are reported as "n/a", so it runs against older servers.
 
 What it changes: the sketch scenarios need a part, so the script creates one
-NEW, UNSAVED scratch part ("MCP_Bench_<time>") and draws three sketches in
-it. It never saves and never touches other content. Close the scratch part
+NEW, UNSAVED scratch part ("MCP_Bench_<time>"), pads one block and draws
+three sketches in it. It never saves and never touches other content. Close the scratch part
 without saving afterwards. --read-only skips that and times only the reads,
 against whatever is active.
 
@@ -182,6 +193,49 @@ class Bench:
         else:
             self.not_available(scenario, "every call failed")
 
+    def once(self, scenario: str, name: str, args: dict[str, Any], note: str = "") -> bool:
+        """Time ONE call (a cold or one-off cost that a warm-up would hide)."""
+        ms, ok, code, text = self.call(name, args)
+        if not ok:
+            reason = "tool not in this server build" if code == "UNKNOWN_TOOL" else f"failed: {code}"
+            if code != "UNKNOWN_TOOL":
+                print(f"{name} failed ({code}): {text[:300]}")
+            self.not_available(scenario, reason)
+            return False
+        self.record(scenario, [ms], mcp_calls=1, note=note)
+        return True
+
+    # ── topology listings ──
+
+    def topology(self, count: int) -> None:
+        """catia_list_faces / catia_list_edges on a fresh 100 x 60 x 40 block:
+        the first listing after the shape changed (the server has nothing
+        cached for that solid), then `count` repeats."""
+        built = True
+        for name, args in (
+            ("catia_create_sketch", {"plane": "xy"}),
+            ("catia_sketch_centered_rectangle", {"width": 100.0, "height": 60.0}),
+            ("catia_close_sketch", {}),
+            ("catia_pad", {"height": 40.0}),
+        ):
+            _ms, ok, code, text = self.call(name, args)
+            if not ok:
+                print(f"{name} failed ({code}): {text[:300]}")
+                if name != "catia_close_sketch":
+                    self.call("catia_close_sketch")
+                built = False
+                break
+        for tool in ("catia_list_faces", "catia_list_edges"):
+            first = f"{tool} (first call on a new solid)"
+            if not built:
+                self.not_available(first, "could not build the block")
+                self.not_available(tool, "could not build the block")
+                continue
+            if self.once(first, tool, {}, note="cold"):
+                self.repeat(tool, tool, {}, count, warmup=0)
+            else:
+                self.not_available(tool, "the first call failed")
+
     # ── sketch scenarios ──
 
     def sketch_single_calls(self, lines: list[tuple[float, float, float, float]]) -> None:
@@ -336,17 +390,19 @@ def main(argv: list[str] | None = None) -> int:
             part_args: dict[str, Any] = {"name": created}
             if args.plm_type != "auto":
                 part_args["plm_type"] = args.plm_type
-            _ms, ok, code, text = bench.call("catia_new_part", part_args)
+            ms, ok, code, text = bench.call("catia_new_part", part_args)
             if not ok:
                 print(f"Cannot create the scratch part ({code}): {text[:300]}")
                 print("Run with --read-only to time the read tools only.")
                 return 3
+            bench.record("catia_new_part (scratch part)", [ms], mcp_calls=1, note="one call")
         bench.repeat("catia_status", "catia_status", {}, args.repeat)
         bench.repeat("catia_get_model_state", "catia_get_model_state", {}, args.repeat)
         bench.repeat("catia_list_features", "catia_list_features", {}, args.repeat)
         if args.screenshots:
             bench.repeat("catia_screenshot (image returned)", "catia_screenshot", {}, args.screenshots)
         if not args.read_only:
+            bench.topology(args.repeat)
             lines = zigzag()
             bench.sketch_single_calls(lines)
             bench.sketch_draw(lines, override)
@@ -370,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         report = {
             "bench": "bench_latency",
-            "version": 1,
+            "version": 2,
             "date": time.strftime("%Y-%m-%d"),
             "mode": backend.mode,
             "mock": bool(args.mock),

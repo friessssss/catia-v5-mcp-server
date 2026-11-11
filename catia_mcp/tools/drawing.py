@@ -19,7 +19,10 @@ copy/paste follow recipes field-proven on 3DEXPERIENCE R428 SP6
 0.4.0: every text content write (catia_drawing_edit_text, set_table_cell,
 link_attribute, add_text) goes through catia_mcp.drawing_text, because on
 R428 assigning DrawingText.Text wipes the text's character formatting and
-substring positions are 1-based (live finding). The tools converted in that
+substring positions are 1-based (confirmed live on R428 SP6, 2026-11-10;
+whole-text FrameType, anchor, angle and font survive the write). R428 names a
+new text 'Text 1' (with a space), so names are matched loosely
+(drawing_model.match_name). The tools converted in that
 release return operation_result envelopes and take 'sheet' to work on a
 sheet other than the active one. The view tools added with it (set_view,
 update, isometric view), sheet management and catia_drawing_export_pdf use
@@ -63,7 +66,7 @@ from catia_mcp.automation import (
     safe_get,
 )
 from catia_mcp.connection import CATIAConnection
-from catia_mcp.drawing_model import TEXT_FRAMES, text_frame_name
+from catia_mcp.drawing_model import TEXT_FRAMES, match_name, text_frame_name
 from catia_mcp.errors import (
     AmbiguousTarget,
     CATIAToolError,
@@ -764,7 +767,13 @@ class DraftingTools:
             },
             **sheet,
             "text_index": {"type": "integer", "description": "1-based text index in the view"},
-            "text_name": {"type": "string", "description": "Text name (instead of the index)"},
+            "text_name": {
+                "type": "string",
+                "description": (
+                    "Text name instead of the index. 3DEXPERIENCE names a new text 'Text 1' "
+                    "(with a space): 'Text.1', 'text_1' and 'Text 1' all reach it"
+                ),
+            },
         }
         frames = sorted(TEXT_FRAMES)
         character_properties = {
@@ -851,7 +860,7 @@ class DraftingTools:
             },
             "wrapping_width": {
                 "type": "number", "minimum": 0,
-                "description": "Width in mm at which the text wraps; 0 = no wrapping (DrawingText.WrappingWidth; unverified, read back)",
+                "description": "Width in mm at which the text wraps; 0 = no wrapping (DrawingText.WrappingWidth; the write is unverified on 3DEXPERIENCE and its read raises on R428 for a text without wrapping, so a value that cannot be read back is a warning)",
             },
             "leader": {
                 "type": "object",
@@ -867,8 +876,9 @@ class DraftingTools:
         }
         preservation = (
             "On 3DEXPERIENCE R428 rewriting a text's content wipes its character formatting "
-            "(frames, colours, bold, fonts); this tool reads the formatting first and puts it back "
-            "with 1-based character positions, then reads it back. If the formatting cannot be "
+            "(frames, colours, bold, substring fonts; confirmed live on R428 SP6); this tool reads "
+            "the formatting first and puts it back with 1-based character positions, then reads it "
+            "back. A line break is a newline in the text and counts as one character. If the formatting cannot be "
             "read on this release the write is refused with UNSUPPORTED_CAPABILITY unless "
             "preserve_format=false; formatting that could not be restored fails with "
             "WRONG_GEOMETRY_EFFECT and lists what was lost."
@@ -1088,11 +1098,15 @@ class DraftingTools:
                     "diamond around one note number), colour, font name and size. Address the "
                     "characters in ONE way: whole_text=true, 'substring' (the exact characters, "
                     "e.g. '5'; safest), or start + length where start is 1-BASED (the first "
-                    "character is 1; 0 is refused). Uses DrawingText.SetParameterOnSubString / "
+                    "character is 1; 0 is refused because CATIA takes it as the whole text; "
+                    "confirmed live on R428 SP6). Uses DrawingText.SetParameterOnSubString / "
                     "SetFontName / SetFontSize and reads every value back; returns the text's "
                     "formatting runs after the change. The CatTextProperty values are read from "
-                    "the installation's type library; when that is not possible the call is "
-                    "refused with UNSUPPORTED_CAPABILITY (pass numeric ids in raw_properties). "
+                    "the installation's type library, else the values confirmed on R428 SP6 are "
+                    "used. underline / overline and subscript / superscript exclude each other. "
+                    "catParagraph (it inserts a line break) and catPlain are refused; "
+                    "catAlignment only with whole_text=true. The colour encoding is not "
+                    "established on 3DEXPERIENCE. "
                     "A property that does not read back fails with WRONG_GEOMETRY_EFFECT."
                 ),
                 "annotations": hints("Format drawing text", idempotent=True),
@@ -1738,14 +1752,24 @@ class DraftingTools:
         drawing = self._find_active_drawing()
         views = self._find_sheet(drawing, sheet_name).Views
         if view_name:
-            for i in range(1, views.Count + 1):
-                v = views.Item(i)
-                if str(v.Name) == view_name:
+            items = [views.Item(i) for i in range(1, views.Count + 1)]
+            view_names = [str(v.Name) for v in items]
+            for v, known in zip(items, view_names):
+                if known == view_name:
                     return v
             alias = self._VIEW_ALIASES.get(" ".join(view_name.lower().split()))
             if alias is not None and views.Count >= alias:
                 return views.Item(alias)
-            names = ", ".join(str(views.Item(i).Name) for i in range(1, views.Count + 1))
+            # 'Front view' / 'front_view' / 'FRONT VIEW': a unique loose match.
+            found, candidates = match_name(view_names, view_name)
+            if found is not None:
+                return items[found]
+            if candidates:
+                raise AmbiguousTarget(
+                    f"'{view_name}' matches several views: {', '.join(repr(c) for c in candidates)}. "
+                    "Pass the exact name."
+                )
+            names = ", ".join(view_names)
             raise ObjectNotFound(
                 f"No view named '{view_name}'. Views: {names}. 'main' and 'background' "
                 "also reach the sheet's Main / Background view."
@@ -2877,10 +2901,12 @@ class DraftingTools:
         self, view: Any, text: Any, controls: dict[str, Any], mode: str
     ) -> tuple[dict[str, Any], list[str]]:
         """Frame, anchor, angle, wrapping width, leader and name of a text,
-        each read back. FrameType is field-proven on R428 SP6; AnchorPosition,
-        Angle, WrappingWidth and Leaders.Add are V5 DrawingText members,
-        UNVERIFIED on 3DEXPERIENCE: a value that does not read back fails with
-        WRONG_GEOMETRY_EFFECT."""
+        each read back. FrameType is field-proven on R428 SP6; the WRITES of
+        AnchorPosition, Angle, WrappingWidth and Leaders.Add are V5
+        DrawingText members, UNVERIFIED on 3DEXPERIENCE: a value that does not
+        read back fails with WRONG_GEOMETRY_EFFECT. READING WrappingWidth
+        raises on R428 SP6 for a text without wrapping (confirmed live,
+        2026-11-10): a failed read-back there is a warning, not a failure."""
         applied: dict[str, Any] = {}
         warnings: list[str] = []
 
@@ -2930,8 +2956,16 @@ class DraftingTools:
         if "wrapping_width" in controls:
             width = controls["wrapping_width"]
             text.WrappingWidth = width
-            actual = float(text.WrappingWidth)
-            if abs(actual - width) > 1e-6:
+            try:
+                actual: Any = float(text.WrappingWidth)
+            except Exception as error:  # noqa: BLE001 - the read raises on R428
+                actual = None
+                warnings.append(
+                    f"WrappingWidth was set to {width:g} mm but could not be read back ({error}); "
+                    "its read raises on 3DEXPERIENCE R428 for a text without wrapping: check with "
+                    "catia_screenshot."
+                )
+            if actual is not None and abs(actual - width) > 1e-6:
                 raise wrong("WrappingWidth", width, actual)
             applied["wrapping_width_mm"] = actual
         if "leader" in controls:
@@ -3048,10 +3082,10 @@ class DraftingTools:
 
     @staticmethod
     def _enum_warning(source: str | None) -> list[str]:
-        if source == drawing_text.SOURCE_SCAN:
+        if source == drawing_text.SOURCE_DEFAULT:
             return [(
-                "CatTextProperty could not be read from the type library: formatting was copied "
-                "by numeric property id (nameless), so runs list 'param_N' keys."
+                "CatTextProperty could not be read from the type library of this CATIA: the "
+                "values confirmed on 3DEXPERIENCE R428 SP6 were used."
             )]
         return []
 
@@ -3409,15 +3443,34 @@ class DraftingTools:
     def _find_member(
         collection: Any, index: Any, name: Any, what: str, where: str, *, default_first: bool = False
     ) -> Any:
-        """Item of a drawing collection by 1-based index or by name."""
+        """Item of a drawing collection by 1-based index or by name.
+
+        A name matches exactly, else uniquely ignoring case and treating
+        '.', ' ' and '_' alike: R428 names a new text 'Text 1' where callers
+        say 'Text.1' (confirmed live, 2026-11-10). Several loose matches are
+        AMBIGUOUS_TARGET. Name and index together must agree."""
         count = int(collection.Count)
         if name:
-            for i in range(1, count + 1):
-                item = collection.Item(i)
-                if str(safe_get(item, "Name", "")) == str(name):
-                    return item
-            names = ", ".join(str(safe_get(collection.Item(i), "Name", "?")) for i in range(1, count + 1))
-            raise ObjectNotFound(f"No {what} named '{name}' in {where}. {what.capitalize()}s: {names or 'none'}.")
+            items = [collection.Item(i) for i in range(1, count + 1)]
+            names = [str(safe_get(item, "Name", "")) for item in items]
+            found, candidates = match_name(names, name)
+            if found is None and candidates:
+                raise AmbiguousTarget(
+                    f"'{name}' matches several {what}s in {where}: "
+                    f"{', '.join(repr(c) for c in candidates)}. Pass the exact name or the "
+                    f"{what}'s 1-based index."
+                )
+            if found is None:
+                raise ObjectNotFound(
+                    f"No {what} named '{name}' in {where}. {what.capitalize()}s: "
+                    f"{', '.join(names) or 'none'}. The 1-based index works too."
+                )
+            if index is not None and not isinstance(index, bool) and index != found + 1:
+                raise InvalidArgument(
+                    f"{what.capitalize()} '{names[found]}' is number {found + 1} in {where}, not "
+                    f"{index!r}: pass the name or the index, or make them agree."
+                )
+            return items[found]
         if index is None:
             if default_first and count >= 1:
                 return collection.Item(1)
@@ -4018,23 +4071,26 @@ class DraftingTools:
         warnings = [
             f"{r['property']} could not be read back." for r in report["applied"] if r["verified"] is None
         ]
-        # SetFontSize(0, 0, size) is field-proven on R428 SP6, the font getters
-        # are not: a font read-back mismatch is reported, not failed.
+        # SetFontSize(0, 0, size) and the font getters are confirmed live on
+        # R428 SP6 for a default text; a font set on a SUBSTRING is not, so a
+        # font read-back mismatch is reported, not failed.
         warnings += [
             f"{r['property']} reads {r.get('read_back')!r} at character {r.get('read_back_at')} after "
-            f"setting {r['value']!r} (the font getters are unverified on 3DEXPERIENCE: check with "
-            "catia_screenshot)."
+            f"setting {r['value']!r} (fonts on a character range are unverified on 3DEXPERIENCE: "
+            "check with catia_screenshot)."
             for r in mismatched if r["property"] in drawing_text.FONT_KEYS
         ]
         if "color" in properties and not isinstance(properties["color"], int):
             warnings.append(
                 "Colours are written as the signed RGBA long of the V5 reference (R<<24 | G<<16 | "
-                "B<<8 | A), unverified on 3DEXPERIENCE: check with catia_screenshot."
+                "B<<8 | A). The encoding is NOT established on 3DEXPERIENCE (live on R428 SP6 "
+                "black read 255 and a write of 1 read back 255): check with catia_screenshot."
             )
         if "frame" in properties:
             warnings.append(
-                "A character-range frame is written as catBorder with the CatTextFrameType code "
-                "that is field-proven for whole-text FrameType; unverified for ranges: check with "
+                "A character-range frame is written as catBorder with the CatTextFrameType code. "
+                "Confirmed live on R428 SP6 for a rectangle (catBorder 1 framed exactly the "
+                "addressed characters); other shapes on a range are unverified: check with "
                 "catia_screenshot."
             )
         return self._result(

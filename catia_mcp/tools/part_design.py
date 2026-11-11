@@ -281,10 +281,18 @@ _BODY = {"type": "string", "description": "Body name (default: the active body)"
 _XYZ = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
 _EDGE_REF = "an edge token from catia_list_edges (or a legacy 'Edge.N')"
 _FACE_REF = "a face token from catia_list_faces (or a legacy 'Face.N')"
+# Confirmed live on R428 SP6 (2026-11-10): a 100 x 60 x 40 mm pad measured
+# 0 -> 240000.0 mm3, a 4 mm x 20 mm pocket removed 1005.3 mm3, its circular
+# pattern of four removed 3015.9 mm3 more (faces 8 -> 14), each with
+# verified=true; a boolean add of a body lying inside the target was caught
+# as FEATURE_NO_EFFECT. Still not exercised live: WRONG_GEOMETRY_EFFECT and
+# the UPDATE_FAILED removal.
 _EFFECT = (
     " The body volume is measured before and after and returned in data.effects; "
-    "no change fails with FEATURE_NO_EFFECT, the wrong sign with WRONG_GEOMETRY_EFFECT, "
-    "and a feature CATIA cannot update fails with UPDATE_FAILED and is removed."
+    "no change fails with FEATURE_NO_EFFECT, the wrong sign with WRONG_GEOMETRY_EFFECT "
+    "(both leave the feature in the tree: effects.modified is true, data.feature names "
+    "it, catia_delete_feature removes it), and a feature CATIA cannot update fails with "
+    "UPDATE_FAILED and is removed."
 )
 _PRISM_LIMITS = {
     "limit_type": {
@@ -378,6 +386,17 @@ def _list_cells_schema(kind: str) -> dict[str, Any]:
             "default": True,
             "description": "Measure descriptors (several CATIA calls per cell, cached until the shape changes). false returns tokens only.",
         },
+        "detail": {
+            "type": "string",
+            "enum": list(topology.DETAIL_LEVELS),
+            "default": "basic",
+            "description": (
+                "'basic' (default, fastest): token, name, type, area / length, centroid, "
+                "normal / axis / direction, radius. 'full' adds what costs more CATIA calls "
+                "per cell: the producing feature ('feature', 'related_features') and bbox_mm. "
+                "The 'feature' filter reads the producing feature whatever the level."
+            ),
+        },
         "limit": {"type": "integer", "minimum": 1, "description": "Return at most this many cells"},
         "sort_by": {
             "type": "string",
@@ -414,7 +433,11 @@ def _list_cells_schema(kind: str) -> dict[str, Any]:
                 "include_bbox": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Also return bbox_mm per cell (faces: one more search per face; edges: from end and mid points)",
+                    "description": (
+                        "Also return bbox_mm per cell without the rest of detail='full' (faces: "
+                        "one more search per face, not yet validated live; edges: from end and "
+                        "mid points, which 3DEXPERIENCE R428 does not expose)"
+                    ),
                 },
             }
         )
@@ -965,12 +988,15 @@ class PartDesignTools:
                 "catia_list_edges",
                 "List the edges of a body's final solid. Each has an opaque 'token' to pass to "
                 "catia_fillet, catia_chamfer and catia_rect_pattern, the legacy name 'Edge.N', "
-                "and descriptors: type (line / circle / curve), length_mm, start_mm, end_mm, "
-                "centroid_mm (mid point), direction or axis_direction, radius_mm, and the "
-                "producing feature when known. Filters select deterministically. Tokens are "
-                "valid until the solid changes; after that they fail with "
-                "STALE_TOPOLOGY_TOKEN. data.coverage says whether every edge of the solid is "
-                "listed (on 3DEXPERIENCE a fallback lists the last feature's edges only).",
+                "and descriptors: type (line / circle / curve), length_mm, direction or "
+                "axis_direction, radius_mm, and on CATIA V5 start_mm, end_mm and centroid_mm "
+                "(3DEXPERIENCE R428 exposes no points on an edge: select there by type, "
+                "direction and length). detail='full' adds the producing feature. Filters "
+                "select deterministically. Tokens are valid until the solid changes; after "
+                "that they fail with STALE_TOPOLOGY_TOKEN. data.coverage says whether every "
+                "edge of the solid is listed (on 3DEXPERIENCE a fallback lists the last "
+                "feature's edges only). Lengths are cross-checked against vertex coordinates; "
+                "a listing whose unit could not be checked carries a warning.",
                 _list_cells_schema("edge"),
                 read_only=True,
             ),
@@ -981,10 +1007,11 @@ class PartDesignTools:
                 "and the pad / pocket limit, the legacy name 'Face.N', and descriptors: type "
                 "(plane / cylinder / cone / sphere / surface), area_mm2, centroid_mm, normal "
                 "(planes, pointing away from the body's centre of gravity), axis_direction and "
-                "radius_mm (cylinders), and the producing feature when known. Example: the "
-                "top face is type='plane', direction='+z', sort_by='z', descending=true, "
-                "limit=1. Tokens are valid until the solid changes; after that they fail with "
-                "STALE_TOPOLOGY_TOKEN.",
+                "radius_mm (cylinders). detail='full' adds the producing feature ('Pad.1', "
+                "'Pocket.1', 'CircPattern.1_ResultOUT'). Example: the top face is "
+                "type='plane', direction='+z', sort_by='z', descending=true, limit=1. Tokens "
+                "are valid until the solid changes; after that they fail with "
+                "STALE_TOPOLOGY_TOKEN. Confirmed live on 3DEXPERIENCE R428 SP6 (2026-11-10).",
                 _list_cells_schema("face"),
                 read_only=True,
             ),
@@ -1547,7 +1574,13 @@ class PartDesignTools:
         """Classify a feature's geometry effect; return the effects on OK,
         raise FEATURE_NO_EFFECT / WRONG_GEOMETRY_EFFECT otherwise. The
         feature stays in the tree in both failure cases (removing it can
-        delete the sketch it absorbed)."""
+        delete the sketch it absorbed), so both report modified=True: the
+        model DID change, by one feature, whatever its volume did.
+
+        Confirmed live on R428 SP6 (2026-11-10): OK for a pad (0 -> 240000
+        mm3), a pocket and a circular pattern; FEATURE_NO_EFFECT for a
+        boolean add of a body lying inside the target ('Add.1' stayed in
+        the tree, volume unchanged)."""
         outcome = classify_effect(
             expect, before, after, faces_before=faces_before, faces_after=faces_after
         )
@@ -1572,7 +1605,7 @@ class PartDesignTools:
             error: CATIAToolError = FeatureNoEffect(
                 f"{label} '{name}' was created in the tree but {verb} ({volumes}). "
                 f"{hint}Delete it with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
         else:
             did = {
@@ -1583,10 +1616,25 @@ class PartDesignTools:
             error = WrongGeometryEffect(
                 f"{label} '{name}' was created but {did} ({volumes}). It remains in the "
                 "tree: delete it with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-        error.data = {"feature": name, "effects": effects}
+        error.data = self._left_in_tree(name, effects)
         raise error
+
+    @staticmethod
+    def _left_in_tree(name: str, effects: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Failure data for a feature that exists in the tree but is not
+        what was asked for: its name, that it is still there, and the tool
+        that removes it."""
+        data: dict[str, Any] = {
+            "feature": name,
+            "feature_created": True,
+            "removed": False,
+            "next_actions": ["catia_delete_feature"],
+        }
+        if effects is not None:
+            data["effects"] = effects
+        return data
 
     def _safe_update(
         self,
@@ -1781,9 +1829,9 @@ class PartDesignTools:
         error = WrongGeometryEffect(
             f"{label} '{name}' was created but CATIA rejected {what}. It remains in the "
             "tree, not built as requested: delete it with catia_delete_feature, then retry.",
-            modified=None,
+            modified=True,
         )
-        error.data = {"feature": name}
+        error.data = self._left_in_tree(name)
         raise error
 
     def _configure(
@@ -1913,6 +1961,10 @@ class PartDesignTools:
         if not body_has_solid(body):
             data.update({"count": 0, "returned": 0, "cells": []})
             return self._result(f"Body '{name}' has no solid shape yet.", data, modified=False)
+        detail = args.get("detail") or "basic"
+        if detail not in topology.DETAIL_LEVELS:
+            raise InvalidArgument("detail must be 'basic' or 'full'.")
+        full = detail == "full"
         listed = topology.list_cells(
             self.conn,
             self.measure,
@@ -1920,8 +1972,12 @@ class PartDesignTools:
             body,
             kind,
             geometry=bool(args.get("include_geometry", True)),
-            bbox=bool(args.get("include_bbox", False)),
+            bbox=bool(args.get("include_bbox", False)) or (full and kind != "Vertex"),
+            # The producing feature is one more CATIA read per cell: only
+            # for detail='full' or when the caller filters on it.
+            features=full or bool(args.get("feature")),
         )
+        data["detail"] = detail
         for warning in listed["warnings"]:
             self._warn(warning)
         cells, filter_warnings = topology.filter_cells(
@@ -1955,11 +2011,17 @@ class PartDesignTools:
         )
         if kind == "Face":
             data["normals"] = listed["normals"]
-        return self._result(
+        result = self._result(
             f"{len(cells)} of {len(listed['cells'])} {plural} of body '{name}'.",
             data,
             modified=False,
         )
+        # Where the call spent its time (search, per-cell reads, the unit
+        # cross-check, ...): the first face listing of the R428 SP6 run of
+        # 2026-11-10 took 8 s and nothing said why.
+        if listed.get("timing"):
+            result["diagnostics"].append(listed["timing"])
+        return result
 
     # ── pad / pocket ──
 
@@ -2138,9 +2200,9 @@ class PartDesignTools:
                 "so it extrudes one-sided along the sketch normal. It remains in the "
                 "tree: delete it with catia_delete_feature, then retry or set the "
                 "extent in CATIA.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name}
+            error.data = self._left_in_tree(name)
             raise error
         self._apply_prism_limits(part, pad, "Pad", spec, limit_ref)
 
@@ -2201,9 +2263,9 @@ class PartDesignTools:
                     f"Pocket '{name}' was created but CATIA rejected the symmetric "
                     "extent, so it is one-sided. Delete it with catia_delete_feature or "
                     "retry without 'symmetric'.",
-                    modified=None,
+                    modified=True,
                 )
-                error.data = {"feature": name}
+                error.data = self._left_in_tree(name)
                 raise error
         else:
             # A pocket cuts on one side of the profile's support plane only,
@@ -2269,9 +2331,9 @@ class PartDesignTools:
                 f"Pocket '{name}' was created but added material instead of removing it "
                 f"(volume {before:.1f} -> {after:.1f} mm3). It remains in the tree: delete "
                 "it with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name, "effects": effects}
+            error.data = self._left_in_tree(name, effects)
             raise error
         if removed <= noise:
             error = FeatureNoEffect(
@@ -2279,9 +2341,9 @@ class PartDesignTools:
                 + (" in the requested direction" if explicit_direction else " in either direction")
                 + f" (volume stayed {before:.1f} mm3). Check that the profile "
                 "intersects the solid, then delete the pocket with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name, "effects": effects}
+            error.data = self._left_in_tree(name, effects)
             raise error
         flip_note = " (direction auto-flipped to reach material)" if flipped else ""
         extent = f"{depth} mm deep" if spec["limit_type"] == "dimension" else spec["limit_type"].replace("_", " ")
@@ -2328,9 +2390,9 @@ class PartDesignTools:
             error = WrongGeometryEffect(
                 f"{kind} '{name}' was created but its angle could not be set to "
                 f"{angle} degrees. Delete it with catia_delete_feature before retrying.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name}
+            error.data = self._left_in_tree(name)
             raise error
 
         effects = self._finish(
@@ -2701,10 +2763,9 @@ class PartDesignTools:
         return f"{note}{where}: sketch point(s) {', '.join(described)} mm."
 
     def _hole_error(self, hole: Any, message: str, effects: dict[str, Any] | None = None) -> WrongGeometryEffect:
-        error = WrongGeometryEffect(message, modified=None)
-        error.data = {"feature": com_name(hole)}
-        if effects:
-            error.data["effects"] = effects
+        # The hole exists in the tree (every caller says so): modified=True.
+        error = WrongGeometryEffect(message, modified=True)
+        error.data = self._left_in_tree(com_name(hole), effects or None)
         return error
 
     def _hole(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2841,9 +2902,9 @@ class PartDesignTools:
                 f"in either direction (volume {before:.1f} -> {after:.1f} mm3; the hole "
                 "is left reversed). Check that the sketch point lies over the solid, "
                 "then delete the hole with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name, "effects": effects}
+            error.data = self._left_in_tree(name, effects)
             raise error
 
         thread_data = None
@@ -2939,7 +3000,7 @@ class PartDesignTools:
                 "over from the previous hole (ThreadingMode could not be set to smooth). "
                 "It remains in the tree; delete it with catia_delete_feature, or retry "
                 "with threaded=true and explicit thread values.",
-                modified=None,
+                modified=True,
             )
 
     def _apply_thread(
@@ -2962,7 +3023,7 @@ class PartDesignTools:
                 f"Hole '{name}' was created but {message} It remains in the tree, not "
                 "correctly threaded; delete it with catia_delete_feature or fix the "
                 "thread in CATIA.",
-                modified=None,
+                modified=True,
             )
 
         if not _set_prop(hole, "ThreadingMode", _THREADED):
@@ -3886,7 +3947,7 @@ class PartDesignTools:
                     f"'{name}' with catia_delete_feature if this is wrong.",
                     modified=True,
                 )
-                error.data = {"feature": name, "effects": effects}
+                error.data = self._left_in_tree(name, effects)
                 raise error
             checks.append(
                 f"bounding box: {fmt(dims_before)} -> {fmt(dims_after)} mm (expected {fmt(expected)})"
@@ -3899,7 +3960,7 @@ class PartDesignTools:
                     "catia_delete_feature if this is wrong.",
                     modified=True,
                 )
-                error.data = {"feature": name, "effects": effects}
+                error.data = self._left_in_tree(name, effects)
                 raise error
             checks.append(f"volume: {volume_before:.1f} -> {volume_after:.1f} mm3")
         if not checks:
@@ -3953,9 +4014,9 @@ class PartDesignTools:
                 f"{label} '{name}' changed the body volume ({volume_before:.1f} -> "
                 f"{volume_after:.1f} mm3), which a rigid move must not. It remains in the "
                 "tree: delete it with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name, "effects": effects}
+            error.data = self._left_in_tree(name, effects)
             raise error
         if cog_expected is None or cog_after is None:
             self._warn(
@@ -3970,9 +4031,9 @@ class PartDesignTools:
                 f"{label} '{name}' was created but the body's centre of gravity is at "
                 f"{effects['cog_after_mm']} mm instead of {effects['cog_expected_mm']} mm "
                 f"({miss:.4f} mm off). It remains in the tree: delete it with catia_delete_feature.",
-                modified=None,
+                modified=True,
             )
-            error.data = {"feature": name, "effects": effects}
+            error.data = self._left_in_tree(name, effects)
             raise error
         effects["verified"] = True
         return self._result(

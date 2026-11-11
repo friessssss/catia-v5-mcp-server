@@ -2,14 +2,192 @@
 
 All notable changes to this project are documented here.
 
-## [0.4.0] — Unreleased (NOT validated on live CATIA)
+## [0.4.1] — live fixes (Unreleased; fixes not yet re-run live)
+
+0.4.0 had its first live run on 3DEXPERIENCE R428 SP6 on 2026-11-10:
+`scripts/probe_drawing_text.py`, `scripts/live_smoke_test.py --drawing
+--plm-type 3DShape` through the HTTP service (59 PASS, 5 FAIL, 3 EYES, 2
+expected SKIP) and `scripts/bench_latency.py`. This entry records what that
+run confirmed, what it showed to be wrong, and what was changed. The
+changes themselves were made offline and are waiting for the re-test in
+docs/TESTING-3DX.md. The package version is 0.4.1 (`catia-mcp status` and
+the smoke report header show it next to the commit).
+
+### Confirmed live on R428 SP6 (2026-11-10)
+- **Substring positions are 1-based.** `SetParameterOnSubString(code, 3, 2)`
+  on `ABCDEFGHIJ` changed positions 3 and 4 and the operator saw the frame
+  on `CD`; (2, 2) framed `BC`; (10, 1) framed `J`.
+- **Start 0 is the whole text for any count**: (0, 1) changed every
+  character, like (0, 0). A set starting past the end is ignored without an
+  error.
+- **Reads past the end mirror the last character**; a read at 0 answers for
+  the whole text.
+- **Assigning `DrawingText.Text` wipes substring properties** (bold, italic,
+  overline, strikethrough, superscript, font size, border, character ratio,
+  spacing, kerning), also when the same content is assigned. **Whole-text
+  properties survive**: `FrameType`, anchor, angle, position, font name and
+  whole-text font size.
+- **`catParagraph` inserts a line break** after the range it is set on.
+  `catPlain` does not hold a value.
+- **Enum values** (public automation constants, read from the type
+  library). `CatTextProperty`: catBold 0, catItalic 1, catUnderline 2,
+  catOverline 3, catStrikethrough 4, catSubscript 5, catSuperscript 6,
+  catFontSize 7, catParagraph 8, catPlain 9, catColor 10, catFontName 11,
+  catBorder 12, catAlignment 13, catCharRatio 14, catCharSpacing 15,
+  catKerning 16. `CatTextFrameType`: catNone 0, catRectangle 1, catSquare 2,
+  catCircle 3, catScoredCircle 4, catDiamond 5, catTriangle 6,
+  catRightFlag 7, catLeftFlag 8, catBothFlag 9, catOblong 10, catEllipse 11,
+  catCustom 12. `catFontSize` on a substring is in thousandths of a
+  millimetre (3500 for 3.5 mm).
+- **New texts are named `Text N`** with a space (`Text 1`), not `Text.1`.
+- **Stale topology tokens are refused**: an edge reference listed before a
+  pocket and a pattern was refused by `catia_fillet` with
+  `STALE_TOPOLOGY_TOKEN`, nothing created.
+- `catia_boolean` answers `FEATURE_NO_EFFECT` for a body that adds no
+  material.
+- **Undo / redo verified by fingerprint**: `verified: true`, the point named
+  in `features_removed` / `features_added`.
+- PASS: `catia_get_model_state` (240000 mm3, fingerprint), `catia_batch`,
+  `catia_sketch_draw`, `catia_find_tools`, `catia_guide`,
+  `catia_get_ui_state`, `catia_dismiss_dialog` refusing an unknown title,
+  screenshots as image content, GSD, parameters, API inspection and search,
+  `catia_run_python`. A standalone 3D Shape still gets no generative view
+  and file export is still refused (both expected SKIPs).
+- Timings through the HTTP service: `catia_status` 67 ms,
+  `catia_get_model_state` 142 ms, `catia_list_features` 52 ms,
+  `catia_screenshot` 261 ms; a 20-line sketch 1216 ms as 20 single calls,
+  286 ms as one `catia_sketch_draw` (4.3x), 716 ms as one `catia_batch`
+  (1.7x). `catia_new_part` took 38 s (3D Shape created in the database
+  session).
+
+### What the first live run got wrong
+- **Units**: `length_mm` of edges and `radius_mm` of cylinders in the
+  topology listings were 1000 times too large (60000 for a 60 mm edge, 4000
+  for a 4 mm radius). Areas, volumes, centroids and distances were right.
+- **Slow first face listing**: the first `catia_list_faces` on a new solid
+  took 8 s for six faces. Trimmed and instrumented, not proven fixed (see
+  below).
+- **Text name lookup**: `catia_drawing_format_text` and
+  `catia_drawing_edit_text` did not find a text unless given its exact R428
+  name (`Text 1`); the lookup is now tolerant of the `Text.1` spelling.
+
+### Changed in the server
+- **Lengths on 3DEXPERIENCE are read as mm.** Raw `GetLength`, `GetRadius`
+  and `GetPerimeter` are already mm on R428 SP6 while area and volume are
+  MKS; `catia_list_edges`, `catia_list_faces` and `catia_measure_element`
+  no longer multiply them by 1000. The unit is cross-checked where the
+  geometry allows it (edge lengths and radii against the body's vertices,
+  once per session; a planar face's perimeter against its area) and a
+  listing whose unit could not be checked says so in `warnings`.
+  `diagnostics` carries a `topology_timing` entry (search, enumerate,
+  describe, unit check, measure calls, `length_unit`).
+- **`catia_list_faces` / `catia_list_edges` take `detail`**: `"basic"`
+  (default: token, type, area or length, centroid, normal / axis, radius)
+  or `"full"` (adds `feature`, `related_features`, `bbox_mm`). The
+  `feature` filter still works with either. Fewer round trips per cell;
+  the cause of the 8 s first listing is NOT identified (it needs CATIA),
+  the timing entry is there to show it on the next run. R428 edges carry
+  no `start_mm` / `end_mm` / `centroid_mm`: select them by type, direction
+  and length.
+- **`FEATURE_NO_EFFECT` / `WRONG_GEOMETRY_EFFECT` report `effects.modified:
+  true`** when the feature stays in the tree, with `data.feature`,
+  `feature_created`, `removed: false` and `catia_delete_feature` as the
+  next action (the generic "recovery is manual" line is dropped when a
+  tool names its own way out).
+- **`STALE_TOPOLOGY_TOKEN`** says how many generations behind the reference
+  is (`generations_behind`, `listed_topology_generation`, `lister_filters`).
+- **Drawing text replay is an allow-list.** Only passive per-character
+  properties are snapshotted and replayed (bold, italic, underline,
+  overline, strikethrough, sub / superscript, colour, border, character
+  ratio / spacing, kerning). `catParagraph` and `catPlain` are refused by
+  name and by number; `catAlignment` only with `whole_text=true`;
+  `catFontSize` / `catFontName` go through `font_size` (mm) / `font_name`.
+  The numeric scan / `param_N` fallback is gone: without a type library the
+  confirmed R428 values are used (`enum_source: "r428_confirmed_default"`).
+  Underline + overline or subscript + superscript in one call is refused.
+- **Text, view, table and dimension names are matched tolerantly**
+  (`Text.1` finds `Text 1`): exact first, then a unique match ignoring case
+  with `.`, space and `_` equivalent; several matches are
+  `AMBIGUOUS_TARGET`.
+- A `wrapping_width` that cannot be read back after it is set is a warning,
+  not an error (the read raises on R428 for a text without wrapping).
+- **`--mock` drawing texts behave like R428 SP6** (1-based, start 0 = whole
+  text, the mirror past the end, `Text N` names, whole-text frame kept on a
+  content write, `catParagraph` line break, the real enum values).
+
+### Fixed in the live-test scripts
+- Face / edge listing rows of the smoke report carry the server's per-phase
+  timing in their note.
+- `scripts/live_smoke_test.py` (three of the five FAILs were its own):
+  - the fillet used an `Edge.1` listed before the solid changed. It now
+    lists the edges again and fillets a current token (a vertical corner
+    edge of the block, chosen by direction and length), and keeps one
+    deliberate stale-token step whose PASS condition is the
+    `STALE_TOPOLOGY_TOKEN` refusal;
+  - the boss lay entirely inside the block. It is now a radius-10 cylinder
+    on the Z axis padded 60 mm, so 20 mm stand proud; the boolean must add
+    pi x 10^2 x 20 = 6283.2 mm3 and the solid must have 17 faces (block 6 +
+    4 holes x 2 + fillet 1 + boss wall and top), with the boss faces checked
+    by centroid and area;
+  - the drawing steps hard-coded `Text.1`; they use `data.name` returned by
+    `catia_drawing_add_text`;
+  - the face-count check read `data.faces`; listings return `data.cells`.
+  - New checks: the block's edges are 40 / 60 / 100 mm and the hole and
+    boss radii 4 / 10 mm (catches the unit error), the pattern removes
+    three more holes, undo / redo are PASS when the tool verified itself.
+  - Every failed postcondition says "expected ..., actual ...". EYES rows
+    are asked at the end and stored answered (`--no-ask` to skip). The
+    report header records the server version and commit from `/health`.
+- `scripts/probe_drawing_text.py` (version 2):
+  - the position-base verdict printed "inconclusive" on data that proves
+    1-based. It now reasons from the patterns above, folds in the
+    operator's answers and reports the mirror and start-0 findings;
+  - `catParagraph`, `catPlain` and `catAlignment` are no longer applied in
+    the "apply everything, then assign Text" test (the paragraph break is
+    why the operator saw two lines); each is probed alone on its own text;
+  - properties that never held a value are no longer reported as
+    "survived";
+  - new value probes: font size (7000 and 7 on a substring), colour (pure
+    red in each plausible packed encoding, one text each), every frame type
+    1..12 on its own labelled text.
+- `scripts/bench_latency.py` (version 2) also times `catia_new_part` and the
+  first / repeated `catia_list_faces` and `catia_list_edges` on a block.
+
+### Docs
+- docs/TESTING-3DX.md is now the re-test sheet (`catia-mcp update`, scripts,
+  the Claude Desktop prompts not reported yet); the platform web-services
+  setup moved to an optional appendix (it was skipped as too much setup).
+- `catia_guide` topic `drawing_text`, docs/3dexperience.md and the README
+  carry the confirmed facts, the enum tables and the measured timings.
+
+### Still not validated live
+- The fixes of this entry, and the corrected smoke flow from the fillet on.
+  `catia_drawing_format_text` and `catia_drawing_edit_text` have never got
+  past the name lookup on live CATIA: the snapshot / replay path has only
+  run against doubles.
+- The vertex cross-check of the length unit (one vertex search and one
+  point measure per vertex, at most 200, once per session), whether the
+  first face listing is faster, and `catia_measure_element` on an edge or a
+  circle (only faces were measured live).
+- The EYES rows of the smoke test: view orientation, the frame on one word,
+  and whether an edit puts it back.
+- The colour packing of `catColor` (a set of 1 was ignored; default 255),
+  `catPlain` / `catAlignment` semantics, the frame-type catalogue, the same
+  text rules inside table cells.
+- `rebind="by_descriptor"`, a real blocking dialog, the assembly rework,
+  every V5 path of 0.4.0, and all of the platform web services (not set up).
+- Everything else in the "Not validated live" list of 0.4.0 that is not
+  named under "Confirmed live" above.
+
+## [0.4.0] — Unreleased (NOT validated on live CATIA when written; first live run 2026-11-10, see 0.4.1)
 
 An overhaul of the runtime, the agent loop and most tool modules, plus a
 new 3DEXPERIENCE web-services layer. **Everything in this entry was built
-and tested offline** (COM doubles, an HTTP fake, an in-memory mock session):
-none of it has been run on live 3DEXPERIENCE or V5 yet. The live checklist is
-docs/TESTING-3DX.md; the unvalidated assumptions are listed at the end of
-this entry. 198 tools are registered (147 in 0.3.0); 39 are listed by default.
+and tested offline** (COM doubles, an HTTP fake, an in-memory mock session).
+Its first live run (3DEXPERIENCE R428 SP6, 2026-11-10) is recorded under
+0.4.1 above, with what it confirmed and what it showed to be wrong; V5 and
+the platform layer have not been run live. The unvalidated assumptions are
+listed at the end of this entry. 198 tools are registered (147 in 0.3.0); 39 are listed by default.
 
 ### Changed (breaking)
 - **Default toolset is `core`.** `tools/list` returns 39 tools instead of
@@ -294,7 +472,7 @@ These replace what the sections above say where they differ.
 - `catia_reorder_feature` is a cut/paste workaround behind
   `confirm_cut_paste=true`.
 
-### Not validated live (all of 0.4.0; the main risks)
+### Not validated live (written before the first live run; see 0.4.1 for what R428 SP6 has confirmed since)
 - **Runtime**: the lazily started STA worker and message filter; attaching
   without `CoInitialize` in `connect()`; `ActiveViewer.Update()` as the
   redraw; one liveness probe per call; the cached write target and the

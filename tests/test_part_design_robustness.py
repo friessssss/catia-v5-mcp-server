@@ -252,7 +252,7 @@ def test_pad_adding_nothing_is_feature_no_effect(rig):
     _pad_rig(r, 0.0)
     result = r.call("catia_pad", {"height": 10})
     assert _code(result) == "FEATURE_NO_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True  # the feature stays in the tree
     assert "Pad.1" in result.structuredContent["message"]
 
 
@@ -311,7 +311,7 @@ def test_pad_extent_rejected_entirely_is_typed_with_a_delete_hint(rig):
     _pad_rig(r, 1000.0, Stubborn)
     result = r.call("catia_pad", {"height": 10, "symmetric": True})
     assert _code(result) == "WRONG_GEOMETRY_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True  # the feature stays in the tree
     assert "catia_delete_feature" in result.structuredContent["message"]
 
 
@@ -355,7 +355,7 @@ def test_hole_type_rejected_is_wrong_geometry_effect(rig):
     _hole_rig(r, _UntypedHole)
     result = r.call("catia_hole", {"diameter": 8, "depth": 20, "type": "counterbored"})
     assert _code(result) == "WRONG_GEOMETRY_EFFECT"
-    assert result.structuredContent["effects"]["modified"] is None
+    assert result.structuredContent["effects"]["modified"] is True  # the feature stays in the tree
     message = result.structuredContent["message"]
     assert "Hole.1" in message and "counterbored" in message and "remains in the tree" in message
 

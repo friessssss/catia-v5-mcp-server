@@ -9,6 +9,22 @@ Settles a coworker's finding that the server must encode correctly:
      whole-text frame? Exactly which properties survive?
   3. Which CatTextProperty values can be set on a substring and read back?
 
+First live run (R428 SP6, 2026-11-10) settled 1 and 2: positions are
+1-based; start 0 addresses the WHOLE text whatever the count; a read one
+past the end mirrors the last character (which fooled version 1 of this
+probe into printing "inconclusive"); assigning Text wipes the substring
+properties and keeps the whole-text ones (FrameType, anchor, angle,
+position, font). It also showed that catParagraph is not a harmless flag:
+setting it INSERTS A LINE BREAK after the range. Version 2 therefore
+
+  - reasons about the position base from those patterns and folds in what
+    the operator sees;
+  - no longer applies catParagraph / catPlain / catAlignment in the
+    "apply everything, then assign Text" test, and probes each of the three
+    on a text of its own (rows P1..P3);
+  - probes value encodings: font size (rows F1, F2), colour as packed RGBA
+    (rows C1..C5) and every whole-text frame type (rows FR1..FR12).
+
 SAFETY. The probe works only in a NEW, UNSAVED drawing that it creates
 itself. It never opens, edits, saves or closes anything else, and it never
 saves the scratch drawing. If it cannot prove that a new drawing editor
@@ -23,6 +39,8 @@ Usage (Windows PowerShell; CATIA started and, on 3DEXPERIENCE, logged in):
     ... probe_drawing_text.py --out C:\\temp\\probe_drawing_text.json
     ... probe_drawing_text.py --border-code 8 --border-value 1   (if the enum cannot be read)
     ... probe_drawing_text.py --no-ask      (do not ask what you see in the drawing)
+The questions at the end matter: which letters carry a frame, which row is
+red and how tall the letters are cannot be read back through the API.
     ... probe_drawing_text.py --mock        (offline self-test against the fake session)
 
 Send the JSON file (default: Desktop\\probe_drawing_text.json) back to the
@@ -46,10 +64,30 @@ from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 SAMPLE = "ABCDEFGHIJ"
-PROBE_VERSION = 1
+PROBE_VERSION = 2
 BORDER_NAME = re.compile(r"border|frame", re.IGNORECASE)
 COLOR_NAME = re.compile(r"colou?r", re.IGNORECASE)
-NUMERIC_PROBE_CODES = range(16)
+FONT_SIZE_NAME = re.compile(r"font_?size", re.IGNORECASE)
+# Properties that change the LAYOUT of the text, not the look of a run.
+# Live on R428 SP6 catParagraph inserted a line break; they are probed one by
+# one on their own texts and kept out of the assignment test.
+LAYOUT_NAME = re.compile(r"paragraph|plain|alignment", re.IGNORECASE)
+NUMERIC_PROBE_CODES = range(17)
+ROWS_PER_COLUMN = 12
+ROW_PITCH = 14.0
+COLUMN_PITCH = 150.0
+# Pure red (and one green) in each plausible packing of a colour into the
+# integer SetParameterOnSubString takes. The default read back live was 255,
+# which is opaque black if the packing is 0xRRGGBBAA. COM longs are signed,
+# so the 0xFF...... values are tried in both spellings. The green row tells
+# 0xRRGGBBAA (green) from 0x00RRGGBB (magenta).
+COLOUR_CANDIDATES: tuple[tuple[str, str, int], ...] = (
+    ("C1", "red as 0xRRGGBBAA, signed 32-bit", -16776961),
+    ("C2", "red as 0xRRGGBBAA, unsigned", 4278190335),
+    ("C3", "red as 0x00RRGGBB", 16711680),
+    ("C4", "red as 0xAARRGGBB, signed 32-bit", -65536),
+    ("C5", "green as 0xRRGGBBAA (magenta if 0x00RRGGBB)", 16711935),
+)
 
 
 # ── small helpers ──
@@ -238,8 +276,15 @@ def full_snapshot(text: Any, properties: dict[str, int], length: int) -> dict[st
     }
 
 
-def survived(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Which properties kept their value across an assignment."""
+def survived(
+    before: dict[str, Any], after: dict[str, Any], untouched: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Which properties kept their value across an assignment.
+
+    `untouched` is the snapshot taken before anything was applied: a
+    substring property whose map never left it (`never_held`: the set was
+    ignored or undone by a later one, e.g. subscript by superscript) cannot
+    be said to have survived, although it compares equal."""
     whole = {
         key: before["whole_text"][key] == after["whole_text"][key]
         for key in before["whole_text"]
@@ -248,10 +293,19 @@ def survived(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     substring = {
         name: before["substring"][name] == after["substring"][name] for name in before["substring"]
     }
+    never_held = sorted(
+        name for name in before["substring"]
+        if untouched is not None and before["substring"][name] == untouched["substring"].get(name)
+    )
     return {
         "whole_text": whole,
         "substring": substring,
         "lost": sorted([k for k, kept in whole.items() if not kept] + [k for k, kept in substring.items() if not kept]),
+        "never_held": never_held,
+        "kept": sorted(
+            [k for k, kept in whole.items() if kept]
+            + [k for k, kept in substring.items() if kept and k not in never_held]
+        ),
     }
 
 
@@ -267,10 +321,12 @@ class Probe:
     def new_text(self, label: str) -> Any:
         """A fresh sample text, with a small label text to its left so the
         user can tell the rows apart in the drawing."""
-        y = 180.0 - 14.0 * self.row
+        column, line = divmod(self.row, ROWS_PER_COLUMN)
+        x = 20.0 + COLUMN_PITCH * column
+        y = 180.0 - ROW_PITCH * line
         self.row += 1
-        self.view.Texts.Add(label, 20.0, y)
-        return self.view.Texts.Add(SAMPLE, 60.0, y)
+        self.view.Texts.Add(label, x, y)
+        return self.view.Texts.Add(SAMPLE, x + 40.0, y)
 
     # ── enums ──
 
@@ -360,12 +416,24 @@ class Probe:
         length = len(SAMPLE)
         frames = (self.report["enums"]["CatTextFrameType"]["values"] or {})
         frame = next((v for k, v in frames.items() if re.search("rect", k, re.IGNORECASE)), 1)
-        result: dict[str, Any] = {"frame_type_set": frame}
+        applied_properties = {
+            name: code for name, code in properties.items() if not LAYOUT_NAME.search(name)
+        }
+        result: dict[str, Any] = {
+            "frame_type_set": frame,
+            "not_applied_here": sorted(set(properties) - set(applied_properties)),
+            "not_applied_reason": (
+                "layout properties: catParagraph inserted a line break on R428 SP6; "
+                "see layout_properties (rows P1..)"
+            ),
+        }
+        properties = applied_properties
         for label, key, new_value in (
             ("T7", "same_content", None),
             ("T8", "changed_content", SAMPLE + "-2"),
         ):
             text = self.new_text(label)
+            untouched = full_snapshot(text, properties, length)
             applied: dict[str, Any] = {
                 "FrameType": attempt(lambda text=text: setattr(text, "FrameType", frame)),
                 "SetFontSize_0_0_7": attempt(lambda text=text: text.SetFontSize(0, 0, 7.0)),
@@ -385,7 +453,8 @@ class Probe:
                 "label": label,
                 "applied_before": {k: (v if failed(v) else "ok") for k, v in applied.items()},
                 "assignment_error": assigned["error"] if failed(assigned) else None,
-                "survived": survived(before, after),
+                "text_changed_by_properties": untouched["whole_text"]["Text"] != before["whole_text"]["Text"],
+                "survived": survived(before, after, untouched),
                 "before": before,
                 "after": after,
             }
@@ -398,6 +467,10 @@ class Probe:
         rows = []
         text = self.new_text("T9")
         for name, code in properties.items():
+            if LAYOUT_NAME.search(name):
+                # Would break the shared text into lines for every later
+                # member (it did on R428 SP6); see layout_properties.
+                continue
             if code == self.border_code:
                 candidates = [self.border_value]
             elif COLOR_NAME.search(name):
@@ -429,61 +502,308 @@ class Probe:
             rows.append(row)
         self.report["property_round_trip"] = rows
 
+    # ── experiment 4: layout properties, one text each ──
 
-def conclude_base(rows: list[dict[str, Any]], length: int) -> dict[str, Any]:
-    """Read the position base off the boundary cases.
+    def layout_properties(self, properties: dict[str, int]) -> None:
+        """catParagraph / catPlain / catAlignment, each alone on its own
+        text: does setting it change the CONTENT (a line break) or the
+        layout of the whole line rather than the two characters asked for?"""
+        length = len(SAMPLE)
+        rows = []
+        layout = [(name, code) for name, code in properties.items() if LAYOUT_NAME.search(name)]
+        for number, (name, code) in enumerate(layout, 1):
+            label = f"P{number}"
+            text = self.new_text(f"{label} {name}")
+            text_before = attempt(lambda text=text: text.Text)
+            baseline = position_map(text, code, length)
+            outcome = attempt(
+                lambda text=text, code=code: text.SetParameterOnSubString(code, 3, 2, 1)
+            )
+            text_after = attempt(lambda text=text: text.Text)
+            after = position_map(text, code, length + 1)
+            rows.append(
+                {
+                    "label": label,
+                    "name": name,
+                    "code": code,
+                    "call": f"SetParameterOnSubString({code}, 3, 2, 1)",
+                    "set_error": outcome["error"] if failed(outcome) else None,
+                    "text_before": text_before,
+                    "text_after": text_after,
+                    "text_changed": text_before != text_after,
+                    "line_break_inserted": (
+                        isinstance(text_after, str) and isinstance(text_before, str)
+                        and text_after.count("\n") > text_before.count("\n")
+                    ),
+                    "read_back_3_2": attempt(
+                        lambda text=text, code=code: text.GetParameterOnSubString(code, 3, 2)
+                    ),
+                    "positions_changed": set_positions(after, baseline),
+                    "before": baseline,
+                    "after": after,
+                }
+            )
+        self.report["layout_properties"] = rows or {
+            "skipped": "no CatTextProperty member is named paragraph / plain / alignment"
+        }
 
-    Reading uses the same indexing as writing, so the middle cases cannot
-    tell the bases apart on their own; the boundaries can: position `length`
-    exists only if counting starts at 1, position 0 only if it starts at 0.
-    The visual check (which letters carry the frame) is the final word."""
+    # ── experiment 5: value encodings ──
+
+    def font_size(self, properties: dict[str, int]) -> None:
+        """Which integer means which height? Live on R428 SP6 a 3.5 mm text
+        read 3500 on a substring (and 7000 after SetFontSize 7.0): thousandths
+        of a millimetre. F1 sets 7000 on 'CD', F2 sets 7."""
+        code = next((c for n, c in properties.items() if FONT_SIZE_NAME.search(n)), None)
+        if code is None:
+            self.report["font_size"] = {"skipped": "no CatTextProperty member is named like font size"}
+            return
+        rows = []
+        for label, value in (("F1", 7000), ("F2", 7)):
+            text = self.new_text(f"{label} size={value}")
+            whole_mm = attempt(lambda text=text: text.GetFontSize(0, 0))
+            initial = attempt(lambda text=text: text.GetParameterOnSubString(code, 3, 2))
+            outcome = attempt(
+                lambda text=text, value=value: text.SetParameterOnSubString(code, 3, 2, value)
+            )
+            rows.append(
+                {
+                    "label": label,
+                    "call": f"SetParameterOnSubString({code}, 3, 2, {value})",
+                    "set_error": outcome["error"] if failed(outcome) else None,
+                    "whole_text_GetFontSize_mm": whole_mm,
+                    "substring_value_before": initial,
+                    "value_per_mm_before": (
+                        round(initial / whole_mm, 3)
+                        if isinstance(initial, (int, float)) and isinstance(whole_mm, (int, float))
+                        and not isinstance(initial, bool) and whole_mm else None
+                    ),
+                    "substring_value_after": attempt(
+                        lambda text=text: text.GetParameterOnSubString(code, 3, 2)
+                    ),
+                    "GetFontSize_3_2_after_mm": attempt(lambda text=text: text.GetFontSize(3, 2)),
+                    "whole_text_GetFontSize_after_mm": attempt(lambda text=text: text.GetFontSize(0, 0)),
+                }
+            )
+        self.report["font_size"] = {"property_code": code, "cases": rows}
+
+    def colours(self, properties: dict[str, int]) -> None:
+        """Pure red in each plausible packing, on 'CD' of its own text. The
+        read-back cannot say which packing is right (CATIA may store any
+        integer): the operator says which row is red."""
+        code = next((c for n, c in properties.items() if COLOR_NAME.search(n)), None)
+        if code is None:
+            self.report["colour"] = {"skipped": "no CatTextProperty member is named like colour"}
+            return
+        rows = []
+        for label, meaning, value in COLOUR_CANDIDATES:
+            text = self.new_text(label)
+            initial = attempt(lambda text=text: text.GetParameterOnSubString(code, 3, 2))
+            outcome = attempt(
+                lambda text=text, value=value: text.SetParameterOnSubString(code, 3, 2, value)
+            )
+            rows.append(
+                {
+                    "label": label,
+                    "meaning": meaning,
+                    "value_set": value,
+                    "value_set_hex": f"0x{value & 0xFFFFFFFF:08X}",
+                    "set_error": outcome["error"] if failed(outcome) else None,
+                    "value_before": initial,
+                    "read_back_3_2": attempt(
+                        lambda text=text: text.GetParameterOnSubString(code, 3, 2)
+                    ),
+                    "read_back_whole_text": attempt(
+                        lambda text=text: text.GetParameterOnSubString(code, 0, 0)
+                    ),
+                }
+            )
+        self.report["colour"] = {"property_code": code, "cases": rows}
+
+    def frame_catalogue(self) -> None:
+        """Every whole-text frame type on a text of its own, labelled with
+        the number and the type library's name, for the operator to compare."""
+        frames = self.report["enums"]["CatTextFrameType"]["values"] or {}
+        names = {int(value): name for name, value in frames.items()}
+        codes = sorted(code for code in names if code > 0) or list(range(1, 13))
+        rows = []
+        for code in codes:
+            name = names.get(code, "unnamed")
+            text = self.new_text(f"FR{code} {name}")
+            outcome = attempt(lambda text=text, code=code: setattr(text, "FrameType", code))
+            rows.append(
+                {
+                    "label": f"FR{code}",
+                    "frame_type": code,
+                    "name": name,
+                    "set_error": outcome["error"] if failed(outcome) else None,
+                    "read_back": attempt(lambda text=text: text.FrameType),
+                }
+            )
+        self.report["frame_catalogue"] = rows
+
+
+# What the operator types for "which letters have a frame", per row, and
+# the position base each answer proves.
+_VISUAL_EVIDENCE = {
+    "T1": {"CD": "1-based", "DE": "0-based"},
+    "T2": {"BC": "1-based", "CD": "0-based"},
+}
+
+
+def _letters_answer(answer: Any) -> str:
+    return re.sub(r"[^A-Z]", "", str(answer or "").upper())
+
+
+def conclude_base(
+    rows: list[dict[str, Any]], length: int, visual: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """The position base, from the read-back patterns and the operator's eyes.
+
+    Reading uses the same indexing as writing, so the middle cases (T1, T2)
+    cannot tell the bases apart by read-back; the boundaries can:
+
+    - T4 sets one character at position `length`. Counting from 1 that is
+      the last character, and it changes. Counting from 0 it is past the
+      end, and nothing changes. A read at `length + 1` MIRRORS the last
+      character on R428 SP6, so "T4 changed [length, length + 1]" is the
+      1-based pattern too (version 1 of this probe demanded exactly
+      [length] and called the live result inconclusive).
+    - T3 sets start 0, count 1. Counting from 0 that is the first character
+      alone. On R428 SP6 it changed EVERY position: start 0 means the whole
+      text whatever the count, so 0 is not a character position.
+
+    The operator's answers for T1 / T2 (which letters carry the frame) are
+    independent evidence and are folded in; a contradiction is reported as
+    such, never averaged away."""
     by_label = {row["label"]: row for row in rows}
-    evidence = []
-    last_ok = by_label["T4"]["set_error"] is None and by_label["T4"]["positions_changed"] == [length]
-    zero_ok = by_label["T3"]["set_error"] is None and by_label["T3"]["positions_changed"] == [0]
-    past_end_effect = bool(by_label["T5"]["positions_changed"])
-    evidence.append(f"position {length} (last character if 1-based) addressable: {last_ok}")
-    evidence.append(f"position 0 (first character if 0-based) addressable on its own: {zero_ok}")
-    evidence.append(f"position {length + 1} (past the end either way) changed something: {past_end_effect}")
-    if last_ok and not zero_ok:
-        verdict = "1-based"
-    elif zero_ok and not last_ok:
-        verdict = "0-based"
+
+    def changed(label: str) -> list[int]:
+        row = by_label.get(label) or {}
+        return [] if row.get("set_error") else list(row.get("positions_changed") or [])
+
+    all_characters = set(range(1, length + 1))
+    t3, t4, t5 = changed("T3"), changed("T4"), changed("T5")
+    last_ok = length in t4 and set(t4) <= {length, length + 1}
+    past_end_mirrors = t4 == [length, length + 1]
+    zero_alone = t3 == [0]
+    zero_is_whole_text = all_characters <= set(t3)
+    past_end_set_ignored = not t5
+    evidence = [
+        f"position {length} (last character if 1-based) addressable: {last_ok}"
+        + (f" (changed positions {t4})" if t4 else ""),
+        f"position 0 (first character if 0-based) addressable on its own: {zero_alone}",
+        f"start 0 with count 1 changed the whole text: {zero_is_whole_text}",
+        (f"a set at position {length + 1} (past the end either way) changed something: "
+        f"{not past_end_set_ignored}"),
+    ]
+    if last_ok and not zero_alone:
+        read_back = "1-based"
+    elif zero_alone and not last_ok:
+        read_back = "0-based"
+    else:
+        read_back = "inconclusive"
+
+    findings = []
+    if past_end_mirrors:
+        findings.append(
+            f"reads past the end mirror the last character: after a set at position {length} "
+            f"only, GetParameterOnSubString at {length + 1} returns the same value"
+        )
+    if zero_is_whole_text:
+        findings.append(
+            "start 0 = whole text for any count: SetParameterOnSubString(code, 0, 1, value) "
+            "changed every character, exactly like (0, 0)"
+        )
+    if past_end_set_ignored and by_label.get("T5", {}).get("set_error") is None and "T5" in by_label:
+        findings.append(
+            f"a set that starts past the end (position {length + 1}) is ignored without an error"
+        )
+
+    votes = []
+    for label, table in _VISUAL_EVIDENCE.items():
+        seen = _letters_answer((visual or {}).get(label))
+        if seen in table:
+            votes.append(table[seen])
+            evidence.append(f"operator saw the frame on '{seen}' in row {label}: {table[seen]}")
+        elif seen:
+            evidence.append(f"operator saw the frame on '{seen}' in row {label}: fits neither base")
+    last_seen = _letters_answer((visual or {}).get("T4"))
+    if last_seen == SAMPLE[-1]:
+        votes.append("1-based")
+        evidence.append(f"operator saw the frame on '{last_seen}' in row T4: 1-based")
+    if not votes:
+        from_visual = "not given"
+    elif len(set(votes)) == 1:
+        from_visual = votes[0]
+    else:
+        from_visual = "contradictory"
+
+    decided = {read_back, from_visual} - {"inconclusive", "not given"}
+    if "contradictory" in decided or len(decided) > 1:
+        verdict = "contradictory: read-back and the operator disagree; look at the drawing again"
+    elif decided:
+        verdict = decided.pop()
     else:
         verdict = "inconclusive"
     return {
-        "verdict_from_read_back": verdict,
+        "verdict": verdict,
+        "verdict_from_read_back": read_back,
+        "verdict_from_visual": from_visual,
         "evidence": evidence,
+        "findings": findings,
         "caveat": (
-            "Derived from GetParameterOnSubString read-back only. Confirm with the visual "
-            "check: in row T1 the frame is on 'CD' if positions are 1-based, on 'DE' if "
-            "0-based; in row T2 on 'BC' if 1-based, on 'CD' if 0-based."
+            "In row T1 the frame is on 'CD' if positions are 1-based, on 'DE' if 0-based; "
+            "in row T2 on 'BC' if 1-based, on 'CD' if 0-based."
         ),
     }
 
 
-def ask_visual(report: dict[str, Any]) -> None:
-    """Ask the user which letters carry the frame; the drawing is the truth."""
+def visual_questions(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """(row label, question) for everything only eyes can settle."""
+    questions = [
+        ("T1", "letters with a frame (requested: start 3, count 2)"),
+        ("T2", "letters with a frame (requested: start 2, count 2)"),
+        ("T3", "letters with a frame (requested: start 0, count 1)"),
+        ("T4", f"letters with a frame (requested: start {len(SAMPLE)}, count 1)"),
+        ("T7", ("frame + properties, then Text assigned the SAME content: what still has a frame? "
+               "Is the text on one line?")),
+        ("T8", "frame + properties, then Text assigned NEW content: what still has a frame?"),
+    ]
+    layout = report.get("layout_properties")
+    for row in layout if isinstance(layout, list) else []:
+        questions.append((row["label"], f"{row['name']} set on CD: what changed? (e.g. 'two lines', 'nothing')"))
+    if isinstance(report.get("font_size"), dict) and "cases" in report["font_size"]:
+        questions.append(("F1", "value 7000 on CD: how tall are CD next to the rest? (same / twice / tiny / huge)"))
+        questions.append(("F2", "value 7 on CD: how tall are CD next to the rest? (same / twice / tiny / huge)"))
+    if isinstance(report.get("colour"), dict) and "cases" in report["colour"]:
+        for label, _meaning, _value in COLOUR_CANDIDATES:
+            questions.append((label, "colour of the letters CD (red / green / blue / magenta / black / other)"))
+    if report.get("frame_catalogue"):
+        questions.append(
+            ("FR", ("rows FR1.. show each frame type with its name: type the numbers whose frame "
+                   "does NOT look like its name (Enter if all match)"))
+        )
+    return questions
+
+
+def ask_visual(report: dict[str, Any], ask: Callable[[str], str] = input) -> None:
+    """Ask the operator what the drawing shows; the drawing is the truth."""
     print()
     print("Look at the scratch drawing in CATIA. Each row has a label (T1, T2, ...) and")
-    print(f"the text {SAMPLE}. Type the letters that have a frame around them")
-    print("(for example CD), 'none', 'all', or just Enter to skip.")
+    print(f"the text {SAMPLE}. Answer in a few words (for example CD, none, all), or")
+    print("press Enter to skip a question.")
     answers = {}
-    for label, hint in (
-        ("T1", "frame requested at start 3, count 2"),
-        ("T2", "frame requested at start 2, count 2"),
-        ("T3", "frame requested at start 0, count 1"),
-        ("T4", f"frame requested at start {len(SAMPLE)}, count 1"),
-        ("T7", "frame + properties, then Text assigned the SAME content: is any frame left?"),
-        ("T8", "frame + properties, then Text assigned NEW content: is any frame left?"),
-    ):
+    for label, hint in visual_questions(report):
         try:
-            answer = input(f"  {label} ({hint}): ").strip()
+            answer = ask(f"  {label} ({hint}): ").strip()
         except EOFError:
             break
         if answer:
-            answers[label] = re.sub(r"[^A-Za-z0-9 ,-]", "", answer)[:40]
+            answers[label] = re.sub(r"[^A-Za-z0-9 ,-]", "", answer)[:60]
     report["visual_check"] = {"answers": answers, "asked": True}
+    cases = (report.get("positions") or {}).get("cases")
+    if cases:
+        report["position_base"] = conclude_base(cases, len(SAMPLE), answers)
 
 
 def run(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -513,6 +833,10 @@ def run(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
     steps.append(("positions", probe.positions))
     steps.append(("text_assignment", lambda: probe.assignment(properties)))
     steps.append(("property_round_trip", lambda: probe.round_trips(properties)))
+    steps.append(("layout_properties", lambda: probe.layout_properties(properties)))
+    steps.append(("font_size", lambda: probe.font_size(properties)))
+    steps.append(("colour", lambda: probe.colours(properties)))
+    steps.append(("frame_catalogue", probe.frame_catalogue))
     for name, step in steps:
         try:
             step()
@@ -525,7 +849,13 @@ def run(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
 def summary(report: dict[str, Any]) -> str:
     lines = []
     base = report.get("position_base") or {}
-    lines.append(f"Position base (read-back): {base.get('verdict_from_read_back', 'not measured')}")
+    lines.append(
+        f"Position base: {base.get('verdict', 'not measured')} "
+        f"(read-back: {base.get('verdict_from_read_back', 'not measured')}; "
+        f"operator: {base.get('verdict_from_visual', 'not given')})"
+    )
+    for finding in base.get("findings", []):
+        lines.append(f"  finding: {finding}")
     for row in (report.get("positions") or {}).get("cases", []):
         lines.append(
             f"  {row['label']} {row['call']}: changed positions {row['positions_changed']}"
@@ -534,8 +864,40 @@ def summary(report: dict[str, Any]) -> str:
     assignment = report.get("text_assignment") or {}
     for key in ("same_content", "changed_content"):
         if key in assignment:
-            lost = assignment[key]["survived"]["lost"]
+            outcome = assignment[key]["survived"]
+            lost = outcome["lost"]
             lines.append(f"Text = <{key}>: lost {', '.join(lost) if lost else 'nothing'}")
+            lines.append(f"  kept {', '.join(outcome.get('kept', [])) or 'nothing'}")
+            if outcome.get("never_held"):
+                lines.append(f"  never held (cannot be judged): {', '.join(outcome['never_held'])}")
+    layout = report.get("layout_properties")
+    for row in layout if isinstance(layout, list) else []:
+        effect = (
+            "INSERTED A LINE BREAK" if row["line_break_inserted"]
+            else "changed the text content" if row["text_changed"]
+            else f"content unchanged; positions reading differently: {row['positions_changed']}"
+        )
+        lines.append(f"{row['label']} {row['name']}({row['code']}) alone: {effect}")
+    font = report.get("font_size")
+    for row in (font or {}).get("cases", []) if isinstance(font, dict) else []:
+        lines.append(
+            f"{row['label']} {row['call']}: {row['whole_text_GetFontSize_mm']} mm read "
+            f"{row['substring_value_before']} before; after: {row['substring_value_after']} "
+            f"(GetFontSize(3, 2) = {row['GetFontSize_3_2_after_mm']})"
+        )
+    colour = report.get("colour")
+    for row in (colour or {}).get("cases", []) if isinstance(colour, dict) else []:
+        lines.append(
+            f"{row['label']} {row['meaning']} = {row['value_set']}: "
+            + (f"error {str(row['set_error'])[:60]}" if row["set_error"] else f"read back {row['read_back_3_2']}")
+        )
+    frames = report.get("frame_catalogue") or []
+    if frames:
+        refused = [f"{r['frame_type']} {r['name']}" for r in frames if r["set_error"] or r["read_back"] != r["frame_type"]]
+        lines.append(
+            f"Frame types set on FR rows: {len(frames) - len(refused)} of {len(frames)} accepted"
+            + (f"; refused or changed: {', '.join(refused)}" if refused else "")
+        )
     trips = report.get("property_round_trip") or []
     good = [f"{r['name']}({r['code']})" for r in trips if r["round_trips"]]
     bad = [f"{r['name']}({r['code']})" for r in trips if not r["round_trips"]]

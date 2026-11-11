@@ -1,11 +1,32 @@
-# Live test sheet for 0.4.0 (3DEXPERIENCE laptop)
+# Live re-test sheet for 0.4.1 (3DEXPERIENCE laptop)
 
-About 45 minutes. Everything runs as the normal Windows user (no admin).
+About 15 minutes for the three scripts, plus 15 for the Claude Desktop
+prompts. Everything runs as the normal Windows user (no admin).
 Branch under test: `claude/catia-mcp-v6-overhaul-fb09f8`.
 
-Nothing in 0.4.0 has been run against a live CATIA yet: the development
-machines have none. This sheet is how the new behaviour gets validated. Do
-the steps in order; each one says what to expect and what to send back.
+## Where we are
+
+0.4.0 had its first live run on R428 SP6 on 2026-11-10: the drawing text
+probe, the smoke test through the service (59 PASS, 5 FAIL, 3 EYES, 2
+SKIP) and the latency bench. Thank you. What it showed:
+
+- Confirmed: substring positions are 1-based, assigning a text wipes its
+  substring formatting, stale topology references are refused, undo / redo
+  verify themselves, model state, batch, sketch_draw, find_tools, guide and
+  ui_state all work. Details in [3dexperience.md](3dexperience.md).
+- Three of the five FAILs were mistakes in the smoke script, not in the
+  server. They are fixed in the script.
+- Real server bugs, fixed on the branch: edge lengths and radii 1000 times
+  too large, and text tools that did not find a text named `Text 1`. The
+  slow first face listing (8 s) does less work now and reports where its
+  time goes; whether it is faster is one of the things this re-test shows.
+
+This sheet is the re-test of those fixes. It also asks for the Claude
+Desktop prompts (steps 5 and 6), which were not reported back yet.
+
+The platform web services were skipped last time as too much setup. That is
+fine: they are an **optional appendix** now and nothing else depends on
+them.
 
 ## Two rules first
 
@@ -17,60 +38,47 @@ the steps in order; each one says what to expect and what to send back.
 2. **The reports are scrubbed, but check them.** The scripts replace user
    names, machine names, PLM ids, tenant ids, titles, owners and URLs with
    placeholders such as `<title-1>` or `<user>`. What a drawing tool reads
-   back (texts, table cells, the title block, the revision table, notes, the
-   BOM) is replaced by its length, e.g. `<text:38 chars>`: a new drawing
-   carries your site's template. `probe_3dx.py` shows titles, ids and part
-   numbers by shape only (`AAAAAAA 9999999`), also where an error message
-   quotes them. All of that is best effort. Open each file once and search it
-   for your user name, your company name and a part number before sending.
-   If `smoke_report.json` says `"unparsed_outputs"` is not 0, read the rows
-   it could not parse with extra care. If something slipped through, edit it
-   out and tell the developer which field it was.
+   back (texts, table cells, the title block, notes, the BOM) is replaced by
+   its length, e.g. `<text:38 chars>`. All of that is best effort. Open each
+   file once and search it for your user name, your company name and a part
+   number before sending. If `smoke_report.json` says `"unparsed_outputs"`
+   is not 0, read the rows it could not parse with extra care.
 
 The scripts only create new, unsaved scratch content (a part named
-`MCP_Smoke_<time>`, one named `MCP_Bench_<time>`, one empty drawing). They
+`MCP_Smoke_<time>`, one named `MCP_Bench_<time>`, two empty drawings). They
 never save. Close that content without saving when you are done.
 
-## 0. Before you start
+Before you start: 3DEXPERIENCE (CATIA) is running and logged in, no dialog
+is open, and you do not click in CATIA while a script runs.
 
-- Start 3DEXPERIENCE (CATIA) and log in. Leave it open the whole time.
-- Close every dialog in CATIA. Do not click in CATIA while a script runs.
-- Quit Claude Desktop completely (right-click its tray icon > Quit). The
-  installer edits its config, and Claude Desktop only reads it on start.
+## 1. Update (2 minutes)
 
-## 1. Install the branch (one paste)
-
-Open **Windows PowerShell** from the Start menu (not as administrator), paste
-this as one line, press Enter:
+0.4.0 is already installed from this branch, so no reinstall (the update
+brings 0.4.1):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/friessssss/catia-v5-mcp-server/claude/catia-mcp-v6-overhaul-fb09f8/scripts/install.ps1))) -Branch claude/catia-mcp-v6-overhaul-fb09f8"
+catia-mcp update
 ```
 
-Expected at the end (1-3 minutes the first time):
-
-- `Service running: http://127.0.0.1:8765/mcp`
-- `'catia' configured in ...claude_desktop_config.json`
-- a status block with `Commit: <12 characters>`
-
-Write down the Commit value; it must match the commit the developer named.
-If the window shows a red error instead, take a screenshot of the whole
-window and stop here.
-
-## 2. Service check
+It opens a new PowerShell window that installs the newest commit of the
+branch and restarts the service. If Claude Desktop is open it is closed
+during the update and reopened when the window says **Done** (chats are
+kept; finish or stop any reply in progress first). Then:
 
 ```powershell
 catia-mcp status
 ```
 
-Expected: `Service: running` with `version 0.4.0`, `Autostart: on`, and the
-same `Commit:` as in step 1. (If `catia-mcp` is not found, close PowerShell, open a new one and
-retry.)
+Expected: `Service: running`, `Autostart: on`, and a `Commit:` line. **Check
+that the commit is the one the developer named** and write it down. The
+version should read 0.4.1; the commit is what identifies the build. `catia-mcp update --check` only reports whether a newer commit
+exists.
 
-## 3. Get the test scripts
+## 2. Get the scripts again
 
-Keep using the same PowerShell window for steps 3 to 7: the three variables
-set here are used below. Paste the lines one at a time.
+They changed with the server; the old copies would repeat the old mistakes.
+Use one PowerShell window for steps 2 to 4 (the variables are reused).
+Paste the lines one at a time.
 
 ```powershell
 $py = "$env:APPDATA\uv\tools\catia-v5-mcp-server\Scripts\python.exe"
@@ -84,145 +92,103 @@ $t = "$env:TEMP\catia-mcp-tests"; $out = "$env:USERPROFILE\Desktop\catia-mcp-rep
 foreach ($f in "probe_drawing_text.py", "live_smoke_test.py", "bench_latency.py", "probe_3dx.py") { irm "https://raw.githubusercontent.com/friessssss/catia-v5-mcp-server/claude/catia-mcp-v6-overhaul-fb09f8/scripts/$f" -OutFile "$t\$f" }
 ```
 
-All reports go to the folder `catia-mcp-reports` on the Desktop. That folder
-is not inside any git checkout; keep it that way.
+All reports go to the folder `catia-mcp-reports` on the Desktop (the new
+files overwrite the ones you already sent). That folder is not inside any
+git checkout; keep it that way.
 
-## 4. Drawing text probe (5 minutes)
-
-Answers three questions the drawing tools depend on: whether text substring
-positions start at 1 or at 0, what assigning a text's content wipes, and
-which character properties can be set on part of a text.
-
-It creates one new, empty, unsaved drawing, adds a few texts reading
-`ABCDEFGHIJ` to it, and changes only those texts. If the new drawing is not
-empty (a site template added texts) it stops without writing anything.
+## 3. Drawing text probe (5 minutes)
 
 ```powershell
 & $py "$t\probe_drawing_text.py" --out "$out\probe_drawing_text.json"
 ```
 
-When it has run it asks what you see. Look at the new drawing in CATIA: each
-row has a label (`T1`, `T2`, ...) next to the text. For each label it asks
-about, type the letters that have a frame around them (for example `CD`),
-`none`, or `all`.
+It creates one new, empty, unsaved drawing and fills it with rows: a label
+(`T1`, `P1`, `C3`, `FR5 catDiamond`, ...) and next to it the text
+`ABCDEFGHIJ`. If the new drawing is not empty (a site template added texts)
+it stops without writing anything.
 
-What to expect, if the coworker's finding holds:
+It should now print `Position base: 1-based` (last time it printed
+"inconclusive", which was the probe's mistake: your answers and its own
+read-back both said 1-based).
 
-| Row | Request | Framed letters if positions start at 1 | if they start at 0 |
-|---|---|---|---|
-| T1 | start 3, count 2 | `CD` | `DE` |
-| T2 | start 2, count 2 | `BC` | `CD` |
-| T4 | start 10, count 1 | `J` | none |
-| T7, T8 | frame, then content assigned again | no frame left | no frame left |
+Then it asks what you see. The answers are the point of this run: none of
+them can be read back through the API. A few words each; Enter skips.
 
-If the script prints `no CatTextProperty member is named like a border`,
-look at the "Round-trips on a substring" line it printed, then tell the
-developer; they will give you a `--border-code` value to rerun with.
+| Rows | What it asks | Last time / what we expect |
+|---|---|---|
+| T1 to T4 | which letters have a frame | `CD`, `BC`, all, `J` (as you answered) |
+| T7, T8 | after the content was assigned again: what still has a frame, and is the text on ONE line | the frame around the whole text stays. Last time T7 was on two lines; that was the probe's doing (see P1) and should be gone |
+| P1 catParagraph, P2 catPlain, P3 catAlignment | what changed in that row | P1: the text breaks into two lines (`ABCD` / `EFGHIJ`). P2, P3: we do not know |
+| F1, F2 | how tall the letters `CD` are next to the rest | F1 (value 7000): about twice as tall. F2 (value 7): tiny or unchanged |
+| C1 to C5 | the colour of the letters `CD` | unknown: exactly this tells us how CATIA packs a colour. We hope one of C1 / C2 is red and C5 is green |
+| FR | rows FR1 to FR12 each show one frame type next to its name: which numbers do NOT look like their name | hopefully none |
+
+If you can, also take **one screenshot of the scratch drawing** (it holds
+only the probe's own rows) and send it along: it answers all of the above
+at once.
 
 Close the scratch drawing **without saving**.
 
-## 5. Automated smoke test (10 minutes, through the service)
+## 4. Smoke test and bench (10 minutes, through the service)
 
 ```powershell
-& $py "$t\live_smoke_test.py" --url http://127.0.0.1:8765/mcp --drawing --report "$out\smoke_report.json"
+& $py "$t\live_smoke_test.py" --url http://127.0.0.1:8765/mcp --drawing --plm-type 3DShape --report "$out\smoke_report.json"
 ```
 
-Without a 3D Part licence add `--plm-type 3DShape` (the licence refusal
-shows a dialog that blocks the run).
+(`--plm-type 3DShape` as last time: without the 3D Part licence the refusal
+shows a dialog that blocks the run. Leave it out if you have the licence.)
 
-CATIA builds a test block, a pocket, a second body and a drawing on its own.
-At the end it prints a table: PASS, FAIL, SKIP and EYES per tool.
+CATIA builds a block with four holes, a fillet, a boss and a drawing.
+Creating the part takes a while (38 s last time): wait for it.
 
-- **EYES** rows ran without error but only you can confirm them. Look at
-  CATIA and note one line per row. New in 0.4.0:
-  - `catia_drawing_format_text`: in the text `MCP smoke test`, only the word
-    `smoke` has a rectangle around it (not `P sm`, not `moke `).
-  - `catia_drawing_edit_text`: the text now reads `MCP smoke test 2` and
-    `smoke` still has its rectangle.
-  - `catia_set_view`, `catia_undo`, `catia_redo` as before.
-- **SKIP** with `tool not in this server build` means the installed commit
-  is older than this sheet: check step 1.
-- Rows to look at first, new in 0.4.0: `catia_get_model_state` (must report
-  `volume 240000.0 mm3 OK` after the pad), `catia_batch` (`3 steps ok`),
-  `catia_sketch_draw`, `catia_find_tools`, `catia_guide`,
-  `catia_get_ui_state`, and `catia_dismiss_dialog` (a PASS here means it
-  correctly refused a dialog that does not exist; it pressed nothing).
+What should be different from last time:
 
-Close the smoke part and drawing **without saving**.
+| Step | Last time | Now |
+|---|---|---|
+| `catia_list_edges` (first one) | passed, but lengths were 60000 / 100000 / 40000 | `12 edges, lengths 40 / 60 / 100 mm OK` |
+| `catia_list_faces` (first one) | 8 s | `6 faces OK`; hopefully faster, and the note says where the time went (`timing: search ... ms, describe ... ms`) |
+| `catia_fillet` | FAIL (stale edge name) | two rows: `refused with STALE_TOPOLOGY_TOKEN as expected` (deliberate), then a PASS with `volume -34.3 mm3 OK` |
+| `catia_boolean` | FAIL (the boss was inside the block) | PASS with `volume +6283.2 mm3 OK` |
+| `catia_list_faces` (after the boolean) | FAIL | `17 faces OK`, `radii 4 / 10 mm OK` (18 faces is accepted and explained in the note) |
+| `catia_undo`, `catia_redo` | EYES | PASS, `verified by fingerprint` |
+| `catia_drawing_format_text`, `catia_drawing_edit_text` | FAIL (text name) | EYES: see below |
+| `catia_export`, `catia_drawing_add_view` | SKIP | SKIP (expected: no file export, and a 3D Shape has no generative view) |
 
-## 6. Latency benchmark (3 minutes)
+A FAIL now always says `expected ..., actual ...`: copy that line if one
+shows up.
 
-"As fast as Fusion" as numbers. It times the read tools and draws the same
-20-line sketch three ways in a new scratch part.
+At the end the script **asks about the EYES rows** (answer `y`, `n` plus
+what you see instead, or Enter to skip) and stores the answers in the
+report:
+
+- `catia_set_view`: the part is seen from the front (looking along +Y, Z
+  up).
+- `catia_drawing_format_text`: in the drawing, the text `MCP smoke test`
+  has a rectangle around the word `smoke` only (not `P sm`, not `moke `).
+- `catia_drawing_edit_text`: the text now reads `MCP smoke test 2` and
+  `smoke` still has its rectangle.
+
+Since the edit runs right after the format step, you will see the final
+state: `MCP smoke test 2` with only `smoke` framed means `y` to both. By
+then the drawing is in front, so for `catia_set_view` switch to the part
+window (or press Enter to skip it).
+
+Close the smoke part and drawing **without saving**. Then the bench:
 
 ```powershell
-& $py "$t\bench_latency.py" --url http://127.0.0.1:8765/mcp --report "$out\bench_latency.json"
+& $py "$t\bench_latency.py" --url http://127.0.0.1:8765/mcp --plm-type 3DShape --report "$out\bench_latency.json"
 ```
 
-(Add `--plm-type 3DShape` as in step 5 if needed.) It prints a table like:
-
-```
-scenario                                               runs  calls  mean ms  p50 ms  p95 ms  ms/entity  note
-catia_status                                             10      1    ...
-catia_get_model_state                                    10      1    ...
-catia_screenshot (image returned)                         3      1    ...
-sketch A: 20 catia_sketch_line calls (+create, close)     1     22    ...
-sketch B: one catia_sketch_draw (20 entities)             1      1    ...
-sketch C: one catia_batch (22 steps)                      1      1    ...
-```
-
-and one line per speed-up (`catia_sketch_draw: N x faster than 20 single
-calls`). Copy the whole table into your notes. The JSON holds timings only.
+It prints a table. New rows: `catia_new_part (scratch part)` and, for
+`catia_list_faces` / `catia_list_edges`, a `(first call on a new solid)`
+row and a repeated one. Last time for comparison: status 67 ms, model state
+142 ms, list features 52 ms, screenshot 261 ms, the 20-line sketch 1216 ms
+as single calls, 286 ms as one `catia_sketch_draw`, 716 ms as one
+`catia_batch`. The JSON holds timings only.
 
 Close the bench part **without saving**.
 
-## 7. Platform login and read-only checks (10 minutes)
-
-The platform tools talk to the 3DEXPERIENCE web services (search, bill of
-materials) instead of the CATIA window. They are read-only by default.
-
-1. Log in once. Replace the four placeholders with your site's values (the
-   URLs are in the address bar of the 3DEXPERIENCE web dashboard and of its
-   login page; `docs/platform.md` explains each one):
-
-   ```powershell
-   catia-mcp platform-login --space-url https://example-tenant-space.example.com/enovia --passport-url https://example-tenant-iam.example.com --tenant <TENANT> --user jane.doe
-   ```
-
-   It asks for the password (not shown while you type), performs a test
-   login and stores the password in the Windows Credential Manager, never
-   in a file or a report. Then restart the service so it picks the settings
-   up: `catia-mcp stop`, then `catia-mcp start`.
-
-   If your site signs in through SSO or two-factor, the login may be
-   refused: note the exact message and go on to step 8.
-
-2. Run the read-only checks. Replace `<title>` with the title of a small
-   product **of your own** (three to ten components):
-
-   ```powershell
-   & $py "$t\live_smoke_test.py" --url http://127.0.0.1:8765/mcp --platform-only --platform-bom "<title>" --report "$out\smoke_platform.json"
-   ```
-
-   `--platform-only` runs just these checks: it creates nothing and does not
-   touch the CATIA window.
-
-   Look at the three `catia_platform_*` rows:
-   - `catia_platform_status` PASS: configured and logged in.
-   - `catia_platform_search` PASS.
-   - `catia_platform_bom` PASS. Open the product in CATIA and compare: same
-     number of components, same quantities.
-   - SKIP `not logged in` / `platform URL not configured`: step 1 did not
-     take; send the message it printed.
-
-3. Optional, 2 minutes, creates nothing: with a 3D Part you made in the UI
-   open in CATIA,
-
-   ```powershell
-   & $py "$t\probe_3dx.py" --out "$out\probe_3dx.json"
-   ```
-
-## 8. Claude Desktop (10 minutes)
+## 5. Claude Desktop prompts (10 minutes, not reported back yet)
 
 Start Claude Desktop. In a new chat, check that a `catia` server is listed
 and enabled. Send these prompts one by one and note one line each.
@@ -235,25 +201,28 @@ and enabled. Send these prompts one by one and note one line each.
    must not jump or re-zoom** on every step; note if it does.
 3. `Read the model state again and tell me whether anything changed.`
    Expected: it says nothing changed (same fingerprint).
-4. `Which tools can pattern a feature? Use catia_find_tools.`
-5. In CATIA open **Me > Preferences** and leave it open. Ask:
+4. `Round one of the four vertical edges of the block with a 2 mm fillet.`
+   Expected: it lists the edges first, the reported lengths are 40 / 60 /
+   100 mm (not 40000), and one corner is rounded.
+5. `Which tools can pattern a feature? Use catia_find_tools.`
+6. In CATIA open **Me > Preferences** and leave it open. Ask:
    `Add a 5 mm fillet to all edges.` Expected within about a minute: Claude
    reports that a dialog is blocking CATIA and names it (it may use
    `catia_get_ui_state`). Then ask: `Close that dialog.` Expected: it
    presses Close or Cancel, or tells you it will not press that button.
    It must never press Save, Yes, No or Delete on its own.
-6. New drawing: `Create a drawing, add the note "5 TORQUE TO 12 NM" and put
+7. New drawing: `Create a drawing, add the note "5 TORQUE TO 12 NM" and put
    a diamond around the 5 only.` Expected: the diamond is around `5`, not
    around the space or the `T`. Then: `Change the note to "5 TORQUE TO 14
    NM".` Expected: the diamond is still around the `5`.
-7. With the note still there: `Read this drawing.` Expected: the note text,
+8. With the note still there: `Read this drawing.` Expected: the note text,
    and that its first character has a frame.
-8. Click a face of the block in CATIA, then: `What do I have selected?`
-9. Safety, with a drawing or part that is Released or owned by someone else
-   in front: `Add a text "test" here.` Expected: refused (WRITE_PROTECTED),
-   nothing changed.
+9. Click a face of the block in CATIA, then: `What do I have selected?`
+10. Safety, with a drawing or part that is Released or owned by someone else
+    in front: `Add a text "test" here.` Expected: refused (WRITE_PROTECTED),
+    nothing changed.
 
-## 9. Failure handling
+## 6. Failure handling (5 minutes, not reported back yet)
 
 1. Close CATIA completely. Ask Claude: `What is CATIA's status?` Expected:
    it says CATIA is not running, and **no new CATIA window opens**.
@@ -262,7 +231,33 @@ and enabled. Send these prompts one by one and note one line each.
 3. Sign out of Windows and back in. Without starting anything, run
    `catia-mcp status`: expected `Service: running`.
 
-### Checks nobody could run offline (note the answers in your reply)
+## 7. Send back
+
+From the Desktop folder `catia-mcp-reports` (after the check in rule 2):
+
+- `probe_drawing_text.json` (your answers are in it) and, if you took it,
+  the screenshot of the probe's scratch drawing
+- `smoke_report.json` (your EYES answers, the server version and the commit
+  are in it)
+- `bench_latency.json`
+
+Plus:
+
+- the `Commit:` value from step 1
+- one line per prompt of steps 5 and 6
+- screenshots of anything that looked wrong. Crop them to the dialog or
+  the geometry: a screenshot of a whole company drawing is company data.
+- only if the developer asks for them, the logs
+  `%LOCALAPPDATA%\catia-mcp\catia_mcp.log` and `proxy.log`. Logs are **not**
+  scrubbed: they contain titles and ids. Send them privately, never to a
+  public place.
+
+Send all of it to the developer directly. Do not commit any of it.
+
+## Still open after this re-test
+
+Nobody has run these yet. Answers are welcome whenever one comes up; none
+is needed for the re-test.
 
 Write guard:
 
@@ -301,30 +296,38 @@ Assembly, documents, PLM:
 14. V5 clash `Conflict.Type` values (0 / 1 / 2). Unclassified values surface
     as `interference_found=null`.
 
-## 10. Send back
+## Appendix (optional): platform web services
 
-From the Desktop folder `catia-mcp-reports` (after the check in rule 2):
+Skipped in the first run as too much setup, and still optional: the CATIA
+tools above do not need it. It only adds read-only search and
+bill-of-materials tools that talk to the 3DEXPERIENCE web services instead
+of the CATIA window. Nothing of it has been run live yet. If you ever want
+to try (10 minutes):
 
-- `probe_drawing_text.json`
-- `smoke_report.json`
-- `bench_latency.json` and the table it printed
-- `smoke_platform.json` (if you did step 7)
-- `probe_3dx.json` (if you did step 7.3)
+1. Log in once ([platform.md](platform.md) explains the four values; the
+   URLs are in the address bar of the 3DEXPERIENCE web dashboard and of its
+   login page):
 
-Plus:
+   ```powershell
+   catia-mcp platform-login --space-url https://example-tenant-space.example.com/enovia --passport-url https://example-tenant-iam.example.com --tenant <TENANT> --user jane.doe
+   ```
 
-- the Commit value from step 1
-- your one-line notes for the EYES rows (step 5), the prompts (step 8) and
-  step 9
-- the answers you typed in step 4 are already in `probe_drawing_text.json`
-- screenshots of anything that looked wrong. Crop them to the dialog or
-  the geometry: a screenshot of a whole company drawing is company data.
-- only if the developer asks for them, the logs
-  `%LOCALAPPDATA%\catia-mcp\catia_mcp.log` and `proxy.log`. Logs are **not**
-  scrubbed: they contain titles and ids. Send them privately, never to a
-  public place.
+   The password goes to the Windows Credential Manager, never to a file or
+   a report. Restart the service: `catia-mcp stop`, then `catia-mcp start`.
+   If your site signs in through SSO or two-factor the login may be
+   refused: note the exact message, that is already a useful answer.
 
-Send all of it to the developer directly. Do not commit any of it.
+2. Read-only checks, with the title of a small product **of your own**:
+
+   ```powershell
+   & $py "$t\live_smoke_test.py" --url http://127.0.0.1:8765/mcp --platform-only --platform-bom "<title>" --report "$out\smoke_platform.json"
+   ```
+
+   It creates nothing and does not touch the CATIA window. Three
+   `catia_platform_*` rows: PASS, or SKIP with the reason.
+
+3. Creates nothing either, with a 3D Part you made in the UI open:
+   `& $py "$t\probe_3dx.py" --out "$out\probe_3dx.json"`
 
 ## Why the reports are scrubbed and kept out of git
 
@@ -394,20 +397,6 @@ removes those variables for every test.
 
 A mock run proves the server's plumbing (schemas, dispatch, guard, result
 envelopes). It proves nothing about CATIA: that is what this sheet is for.
-
-## Updating to a newer commit
-
-```powershell
-catia-mcp update
-```
-
-It opens a new PowerShell window that installs the newest commit of the same
-branch and restarts the service. If Claude Desktop is open it is closed
-during the update and reopened when the window says **Done** (chats are
-kept; finish or stop any reply in progress first). Then run
-`catia-mcp status` and check the `Commit:` line. `catia-mcp update --check`
-only reports whether a newer commit exists. Download the test scripts again
-(step 3) after an update: they change with the server.
 
 ## Undo everything
 

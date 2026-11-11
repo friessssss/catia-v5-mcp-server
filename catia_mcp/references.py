@@ -198,7 +198,9 @@ def search_cells(
     none at all (a boolean, Add.1), while the body search returns the final
     solid (14 faces for a block with 4 holes, 15 on the smoke block after a
     boolean). Falling back to the last shape would index a partial cell
-    set, so there is no fallback.
+    set, so there is no fallback. Confirmed again live on R428 SP6
+    (2026-11-10): 6 faces after the pad, 14 after a pocket patterned four
+    times and a boolean whose feature ('Add.1') was the last shape.
 
     3DEXPERIENCE edges: the generic ``Topology.Edge`` search on the body
     returned 16 edges for a 12-edge box on R428 SP6 (the extra hits are
@@ -298,7 +300,8 @@ def topology_reference(conn: CATIAConnection, kind: str, index: int, body: Any |
     is checked like its token: when the solid changed since the listing, the
     index is refused with STALE_TOPOLOGY_TOKEN instead of silently naming
     whatever cell sits at that position now (catia_mcp.topology.resolve does
-    the check). An index that was never listed has nothing to be checked
+    the check; confirmed live on R428 SP6, 2026-11-10, for an 'Edge.1'
+    listed two generations before a fillet asked for it). An index that was never listed has nothing to be checked
     against and is resolved by position, as before; callers that want the
     warning saying so call catia_mcp.topology.resolve themselves."""
     from catia_mcp import topology  # late: topology imports this module
