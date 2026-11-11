@@ -7,6 +7,10 @@ not a generic one. The CHM is decompiled once with hh.exe (built into
 Windows; 7-Zip is a fallback) into the state directory, and a JSON index of
 the pages is cached next to it.
 
+The first build can take minutes on a large reference, so ApiDocs can run it
+on a background thread (ensure_async) and report progress instead of holding
+the CATIA worker.
+
 The pure functions (build_index, search, page_text, strip_html) need no
 CATIA and no Windows, so they are tested offline. Locating the CHM from
 Application.FullName and running hh.exe -decompile need live validation on
@@ -22,6 +26,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -84,14 +90,21 @@ def _title(markup: str, fallback: str) -> str:
     return fallback
 
 
-def build_index(html_dir: Path) -> list[dict[str, str]]:
+def build_index(
+    html_dir: Path, progress: Callable[[int, int], None] | None = None
+) -> list[dict[str, str]]:
     """One entry per HTML page under html_dir: page (relative POSIX path),
-    title, text (stripped, truncated to INDEX_TEXT_CHARS)."""
+    title, text (stripped, truncated to INDEX_TEXT_CHARS). `progress` is
+    called with (pages done, pages total) as the pages are read."""
     root = Path(html_dir)
     entries: list[dict[str, str]] = []
-    for path in sorted(root.rglob("*")):
-        if path.suffix.lower() not in _HTML_SUFFIXES or not path.is_file():
-            continue
+    pages = [
+        path for path in sorted(root.rglob("*"))
+        if path.suffix.lower() in _HTML_SUFFIXES and path.is_file()
+    ]
+    for done, path in enumerate(pages, start=1):
+        if progress is not None and (done == 1 or done % 50 == 0 or done == len(pages)):
+            progress(done, len(pages))
         markup = _decode(path.read_bytes())
         text = strip_html(markup)
         entries.append({
@@ -339,7 +352,9 @@ def extract_chm(
     )
 
 
-def load_index(html_dir: Path) -> list[dict[str, str]]:
+def load_index(
+    html_dir: Path, progress: Callable[[int, int], None] | None = None
+) -> list[dict[str, str]]:
     """The cached index of html_dir, built on first use."""
     cache = Path(html_dir) / _INDEX_FILE
     if cache.is_file():
@@ -347,8 +362,12 @@ def load_index(html_dir: Path) -> list[dict[str, str]]:
             return json.loads(cache.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-    index = build_index(html_dir)
-    cache.write_text(json.dumps(index), encoding="utf-8")
+    index = build_index(html_dir, progress)
+    # Written under a temporary name: a half-written index must never be
+    # mistaken for the cache by a later start.
+    partial = cache.with_name(cache.name + ".partial")
+    partial.write_text(json.dumps(index), encoding="utf-8")
+    partial.replace(cache)
     return index
 
 
@@ -362,7 +381,15 @@ def cached_extractions() -> list[Path]:
 class ApiDocs:
     """Lazily locates, extracts and indexes one installation's CHM; falls
     back to an index of CATIA's type libraries (exact member signatures and
-    helpstrings, no prose) when the CHM is missing or cannot be unpacked."""
+    helpstrings, no prose) when the CHM is missing or cannot be unpacked.
+
+    Decompiling a large CHM and indexing its pages takes from seconds to
+    minutes. `ensure_async` runs that part on a background thread and
+    returns None while it is still going, so the caller (the single CATIA
+    worker) is never held for the whole build: it reports INDEX_BUILDING
+    with `progress()` and the agent calls again. `ensure` is the blocking
+    variant. The type-library fallback reads live COM objects, so it always
+    runs on the calling thread."""
 
     def __init__(self, runner: Callable[..., Any] = subprocess.run) -> None:
         self.runner = runner
@@ -370,6 +397,12 @@ class ApiDocs:
         self.index: list[dict[str, str]] | None = None
         self.source: str | None = None
         self.note: str | None = None
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._error: BaseException | None = None
+        self._progress: dict[str, Any] = {"state": "idle"}
+        self._started = 0.0
+        self._dest: Path | None = None
 
     def ensure(
         self,
@@ -381,29 +414,126 @@ class ApiDocs:
         try:
             html_dir = self._chm_dir(app_full_name)
         except UnsupportedCapability as error:
-            if typelibs is None:
-                raise
-            from catia_mcp.introspect import typelib_index
-
-            libs = typelibs()
-            index = typelib_index(libs)
-            if not index:
-                raise UnsupportedCapability(
-                    f"{error} No CATIA type library could be read either."
-                ) from error
-            self.html_dir = None
-            self.index = index
-            self.source = f"CATIA type libraries ({len(libs)} loaded)"
-            self.note = f"Help file unavailable, searching type libraries instead: {error}"
-            return None, index
+            return self._typelib_fallback(error, typelibs)
         self.html_dir = html_dir
         self.index = load_index(html_dir)
+        self._progress = {"state": "ready"}
         return html_dir, self.index
+
+    def _typelib_fallback(
+        self, error: UnsupportedCapability, typelibs: Callable[[], list[Any]] | None
+    ) -> tuple[Path | None, list[dict[str, str]]]:
+        if typelibs is None:
+            raise error
+        from catia_mcp.introspect import typelib_index
+
+        libs = typelibs()
+        index = typelib_index(libs)
+        if not index:
+            raise UnsupportedCapability(
+                f"{error} No CATIA type library could be read either."
+            ) from error
+        self.html_dir = None
+        self.index = index
+        self.source = f"CATIA type libraries ({len(libs)} loaded)"
+        self.note = f"Help file unavailable, searching type libraries instead: {error}"
+        self._progress = {"state": "ready"}
+        return None, index
+
+    # ── Background build ──
+
+    def _build(self, app_full_name: str | None) -> None:
+        try:
+            html_dir = self._chm_dir(app_full_name)
+            with self._lock:
+                self._progress = {"state": "building", "phase": "indexing",
+                                  "pages_indexed": 0, "pages_total": None}
+
+            def on_page(done: int, total: int) -> None:
+                with self._lock:
+                    self._progress = {"state": "building", "phase": "indexing",
+                                      "pages_indexed": done, "pages_total": total}
+
+            index = load_index(html_dir, on_page)
+            with self._lock:
+                self.html_dir = html_dir
+                self.index = index
+                self._progress = {"state": "ready"}
+        except BaseException as error:  # noqa: BLE001 -- handed to the next caller
+            with self._lock:
+                self._error = error
+                self._progress = {"state": "failed", "error": str(error)}
+
+    def start(self, app_full_name: str | None) -> bool:
+        """Start the background CHM build unless one is running or the
+        index is ready. True when a build is (now) running."""
+        with self._lock:
+            if self.index is not None:
+                return False
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            self._error = None
+            self._started = time.monotonic()
+            self._dest = None
+            self._progress = {"state": "building", "phase": "extracting"}
+            self._thread = threading.Thread(
+                target=self._build, args=(app_full_name,), name="catia-apidocs", daemon=True
+            )
+            self._thread.start()
+            return True
+
+    def progress(self) -> dict[str, Any]:
+        """State of the index: idle, building (phase extracting/indexing,
+        with counts), ready or failed."""
+        with self._lock:
+            info = dict(self._progress)
+            dest = self._dest
+            started = self._started
+        if info.get("state") == "building":
+            info["elapsed_s"] = round(time.monotonic() - started, 1)
+            if info.get("phase") == "extracting" and dest is not None:
+                try:
+                    info["files_extracted"] = sum(1 for _ in dest.rglob("*.htm*"))
+                except OSError:
+                    pass
+        return info
+
+    def ensure_async(
+        self,
+        app_full_name: str | None,
+        typelibs: Callable[[], list[Any]] | None = None,
+        wait_s: float = 0.0,
+    ) -> tuple[Path | None, list[dict[str, str]]] | None:
+        """Like ensure, but the CHM work happens on a background thread.
+        Waits up to wait_s for it; returns None while it is still building
+        (see progress()). A CHM that cannot be used falls back to the type
+        libraries on the calling thread; a failure is raised once and the
+        next call starts over."""
+        if self.index is not None:
+            return self.html_dir, self.index
+        self.start(app_full_name)
+        thread = self._thread
+        if thread is not None:
+            thread.join(max(0.0, wait_s))
+            if thread.is_alive():
+                return None
+        with self._lock:
+            error, self._error = self._error, None
+            if error is not None:
+                self._thread = None
+        if error is None:
+            assert self.index is not None
+            return self.html_dir, self.index
+        if isinstance(error, UnsupportedCapability):
+            return self._typelib_fallback(error, typelibs)
+        raise error
 
     def _chm_dir(self, app_full_name: str | None) -> Path:
         chm = find_chm(app_full_name)
         if chm is not None:
-            html_dir = extract_chm(chm, extraction_dir(chm), self.runner)
+            dest = extraction_dir(chm)
+            self._dest = dest
+            html_dir = extract_chm(chm, dest, self.runner)
             self.source = str(chm)
             return html_dir
         cached = cached_extractions()
@@ -436,6 +566,7 @@ class ApiDocs:
 
     def describe(self) -> dict[str, Any]:
         info: dict[str, Any] = {"source": self.source, "pages": len(self.index or [])}
+        info["index_state"] = self.progress().get("state")
         if self.note:
             info["note"] = self.note
         return info

@@ -108,6 +108,8 @@ def test_rejected_call_is_catia_busy_and_keeps_the_connection(monkeypatch):
         try:
             result = await server.call_tool("catia_list_documents", {})
             assert result.structuredContent["code"] == "CATIA_BUSY"
+            assert result.structuredContent["effects"]["modified"] is False
+            assert result.structuredContent["data"]["call_state"] == "rejected"
             assert server.connection.app is not None
         finally:
             await server.close()
@@ -319,7 +321,7 @@ def test_run_python_exposes_out_parameter_helpers():
     calls = []
 
     class SystemService:
-        def Evaluate(self, code, language, function, params):  # noqa: N802
+        def Evaluate(self, code, language, function, params):
             calls.append((function, code))
             return [1.0, 2.0, 3.0] if function == "catia_mcp_fill" else ["a", "b"]
 

@@ -14,12 +14,15 @@ compatibility report or GitHub issue.
 On 3DEXPERIENCE it additionally probes the session services (create, open,
 save, search), the editor services (measure, inertia, product, drawing) and
 reads the CATMeasurableType enum from the installation's type library.
+
+The report also says what the perception tools can do on this host: whether
+window inspection (Win32) is available, which CATIA dialogs are open, and
+whether Pillow is installed for image resizing.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
-import json
 import os
 import sys
 from typing import Any
@@ -27,6 +30,7 @@ from typing import Any
 from catia_mcp.automation import safe_get
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.introspect import find_enum
+from catia_mcp.results import operation_result
 
 # Factory methods probed on an active Part document. These lists mirror
 # the methods the real tools call, so a probe that fails here fails the
@@ -116,23 +120,35 @@ class DiagnosticsTools:
                     "UNSUPPORTED_CAPABILITY, and include its output when "
                     "reporting compatibility issues. Probing factories requires "
                     "an active Part; without one, only application-level info is "
-                    "reported."
+                    "reported. Also reports the perception capabilities of this host "
+                    "(window/dialog inspection, open dialogs, Pillow). Read-only: the "
+                    "probes resolve member names and never invoke a creation method. "
+                    "The report is in data (python, catia, plm / workbenches, factories, "
+                    "perception, notes)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Diagnose the CATIA installation",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             },
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         match tool_name:
             case "catia_diagnose":
                 return self._diagnose()
             case _:
                 raise ValueError(f"Unknown diagnostics tool: {tool_name}")
 
-    def _diagnose(self) -> str:
+    def _diagnose(self) -> dict[str, Any]:
         self.conn.ensure_connected()
         app = self.conn.app
 
@@ -145,9 +161,62 @@ class DiagnosticsTools:
         else:
             report["workbenches"] = self._workbench_probe()
             report["factories"] = self._factory_probe()
+        report["perception"] = self._perception_info(self.conn)
         report["notes"] = self._notes(report)
+        catia = report["catia"]
+        release = catia.get("release")
+        return operation_result(
+            tool="catia_diagnose",
+            ok=True,
+            code="OK",
+            message=(
+                f"{catia['platform']}"
+                + (f" R{release}" if release is not None else "")
+                + f": {len(report['notes'])} note(s). " + report["notes"][0]
+            ),
+            data=report,
+            modified=False,
+        )
 
-        return json.dumps(report, indent=2)
+    @staticmethod
+    def _perception_info(conn: Any = None) -> dict[str, Any]:
+        """What catia_get_ui_state / catia_screenshot can do on this host.
+        Win32 only: no COM call. A mock session (CATIA_MCP_MOCK, or `conn`
+        attached to a mock Application) is never probed: the windows found
+        would belong to a real CATIA on the same machine."""
+        info: dict[str, Any] = {}
+        try:
+            from catia_mcp import mock, winutil
+
+            if mock.enabled() or (conn is not None and mock.is_mock(conn)):
+                return {
+                    "window_inspection": False,
+                    "window_inspection_reason": winutil.MOCK_REASON,
+                    "ui_blocked": None,
+                    "open_dialogs": [],
+                }
+            state = winutil.ui_state()
+            info["window_inspection"] = state["supported"]
+            if not state["supported"]:
+                info["window_inspection_reason"] = state.get("reason")
+            info["ui_blocked"] = state["blocked"]
+            info["open_dialogs"] = [
+                {"title": d["title"], "modal": d.get("modal"),
+                 "buttons": [b["label"] for b in d.get("buttons", [])]}
+                for d in state["dialogs"]
+            ]
+            rules, rejected = winutil.env_rules()
+            info["dialog_allowlist"] = [r.describe() for r in winutil.builtin_rules() + rules]
+            if rejected:
+                info["dialog_allowlist_rejected"] = rejected
+        except Exception as e:  # noqa: BLE001 -- a diagnosis reports, it does not fail
+            info["window_inspection"] = False
+            info["window_inspection_reason"] = str(e)
+        try:
+            info["pillow_version"] = importlib.metadata.version("Pillow")
+        except Exception:  # noqa: BLE001 -- optional dependency
+            info["pillow_version"] = None
+        return info
 
     def _python_info(self, app: Any) -> dict[str, Any]:
         info: dict[str, Any] = {

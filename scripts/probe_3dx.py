@@ -21,15 +21,28 @@ unsaved object in the session (close it without saving); it is remembered so
 catia_new_part / catia_new_product use it next time. Refused types are
 remembered too, so the server never asks CATIA for them again.
 
+The JSON is scrubbed by default: titles and the values of V_Name,
+PLM_ExternalID and V_PartNumber are replaced by their SHAPE (letters -> A/a,
+digits -> 9, punctuation kept: "prd-12345678-00001234" becomes
+"aaa-99999999-99999999"), and this machine's user, host and home directory
+are replaced by placeholders. The same titles and values are replaced by
+their shape wherever else they occur (an error message or traceback quoting
+them, the window caption). PLM type names are kept: they are what the probe
+is for. --no-scrub keeps everything. Scrubbing is best effort: an error text
+can quote something the report holds nowhere else, so skim the file.
+
 Send the JSON file (default: Desktop\\probe_3dx.json) back to the developer.
+Do not commit it to the repository: it is public.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
+import socket
 import sys
 import traceback
 from collections.abc import Callable
@@ -48,6 +61,148 @@ PROBE_ATTRIBUTES = (
 )
 MEMBER_FILTER = re.compile(r"Attribute|Type|Custom|Part", re.IGNORECASE)
 API_QUERIES = ("PLMCreate", "GetCustomType", "PartNumber", "Enterprise", "EIN", "PLMNewService")
+
+
+# Attribute values that identify the site's data; the others (V_usage,
+# V_discipline, revision, current) are kept as read.
+MASKED_ATTRIBUTES = frozenset({"V_Name", "PLM_ExternalID", "V_PartNumber"})
+# Report keys holding a title of the user's content.
+TITLE_KEYS = frozenset({"title", "source"})
+
+
+def mask(value: Any) -> Any:
+    """The shape of a string: letters -> A/a, digits -> 9, the rest kept."""
+    if not isinstance(value, str):
+        return value
+    out = []
+    for char in value:
+        if char.isdigit():
+            out.append("9")
+        elif char.isalpha():
+            out.append("A" if char.isupper() else "a")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _machine_strings() -> list[tuple[str, str]]:
+    def safe(fn: Callable[[], str]) -> str:
+        try:
+            return fn() or ""
+        except Exception:  # noqa: BLE001 -- best effort
+            return ""
+
+    pairs = [
+        (os.path.expanduser("~"), "<home>"),
+        (os.environ.get("USERNAME") or os.environ.get("USER") or "", "<user>"),
+        (safe(getpass.getuser), "<user>"),
+        (os.environ.get("COMPUTERNAME") or "", "<host>"),
+        (safe(socket.gethostname), "<host>"),
+        (os.environ.get("USERDOMAIN") or "", "<domain>"),
+    ]
+    return [(value, label) for value, label in pairs if len(value) >= 3 and value not in ("~", "/")]
+
+
+def scrub_machine(text: str) -> str:
+    for value, label in sorted(set(_machine_strings()), key=lambda pair: -len(pair[0])):
+        text = re.sub(re.escape(value), label, text, flags=re.IGNORECASE)
+    return text
+
+
+# Shorter titles would be replaced inside ordinary words.
+MIN_SECRET_LENGTH = 3
+# Values under these keys are type and member names, the point of the probe:
+# a title that happens to equal one must not mask them. Their "error" texts
+# are still scrubbed.
+STRUCTURE_KEYS = frozenset(
+    {
+        "type_name", "GetCustomType", "members", "type", "classified", "kind",
+        "discovered_as", "remembered_as", "plm_new_service", "system_configuration",
+    }
+)
+ERROR_KEY = "error"
+
+
+def collect_secrets(data: Any, key: str | None = None, in_title: bool = False) -> set[str]:
+    """Every title and masked attribute value of an unscrubbed report: the
+    strings that must not survive anywhere, e.g. quoted by an error."""
+    found: set[str] = set()
+    if key == "api_search":
+        return found
+    if isinstance(data, dict):
+        for name, value in data.items():
+            if key == "attributes" and name in MASKED_ATTRIBUTES and isinstance(value, dict):
+                if isinstance(value.get("value"), str):
+                    found.add(value["value"])
+                continue
+            if name == ERROR_KEY:
+                continue
+            found |= collect_secrets(value, name, in_title or name in TITLE_KEYS)
+    elif isinstance(data, list):
+        for value in data:
+            found |= collect_secrets(value, key, in_title)
+    elif isinstance(data, str) and in_title:
+        found.add(data)
+    return {value for value in found if len(value.strip()) >= MIN_SECRET_LENGTH}
+
+
+def scrub_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """Free text (an error, a traceback, the caption): the report's titles
+    and masked values replaced by their shape, then this machine's names."""
+    if secrets:
+        # One pass, longest first, so a shape is never matched again.
+        pattern = "|".join(re.escape(value) for value in sorted(secrets, key=len, reverse=True))
+        text = re.sub(pattern, lambda match: mask(match.group(0)), text, flags=re.IGNORECASE)
+    return scrub_machine(text)
+
+
+def scrub(
+    data: Any,
+    key: str | None = None,
+    titles: bool = True,
+    in_title: bool = False,
+    secrets: tuple[str, ...] | None = None,
+    structure: bool = False,
+) -> Any:
+    """A scrubbed copy of the report (see the module docstring).
+
+    A title is masked wherever it sits beneath a "title" / "source" key: the
+    probe stores some as a bare string and some as attempt()'s
+    {"value": ...}. Under "api_search" those keys are documentation page
+    titles, not the user's content, and are kept."""
+    if secrets is None:
+        secrets = tuple(collect_secrets(data, key))
+    if key == "api_search":
+        titles, in_title, secrets = False, False, ()
+    if isinstance(data, dict):
+        if key == "attributes":
+            cleaned: dict[str, Any] = {}
+            for name, result in data.items():
+                if name in MASKED_ATTRIBUTES and isinstance(result, dict) and "value" in result:
+                    cleaned[name] = {"value": mask(result["value"]), "masked": True}
+                else:
+                    cleaned[name] = scrub(result, name, titles, False, secrets, structure)
+            return cleaned
+        return {
+            name: scrub(
+                value,
+                name,
+                titles,
+                titles and (in_title or name in TITLE_KEYS),
+                secrets,
+                structure or name in STRUCTURE_KEYS,
+            )
+            for name, value in data.items()
+        }
+    if isinstance(data, list):
+        return [scrub(value, key, titles, in_title, secrets, structure) for value in data]
+    if isinstance(data, str):
+        if key == ERROR_KEY:
+            return scrub_text(data, secrets)
+        if in_title:
+            return mask(data)
+        return scrub_machine(data) if structure else scrub_text(data, secrets)
+    return data
 
 
 def attempt(fn: Callable[[], Any]) -> dict[str, Any]:
@@ -250,6 +405,11 @@ def main() -> int:
         help="Try PLMCreate once per discovered custom type (each refusal may show a licence dialog)",
     )
     parser.add_argument("--type", action="append", default=[], help="Extra PLM type to try with --try-create")
+    parser.add_argument(
+        "--no-scrub",
+        action="store_true",
+        help="Keep titles, ids and part numbers in the JSON (default: replaced by their shape)",
+    )
     args = parser.parse_args()
 
     from catia_mcp.connection import CATIAConnection
@@ -304,6 +464,13 @@ def main() -> int:
     except Exception:  # noqa: BLE001 -- always write what was collected
         report["fatal"] = traceback.format_exc()
 
+    if args.no_scrub:
+        report["scrubbed"] = False
+    else:
+        # Through JSON first, so every value is a plain type the scrubber walks.
+        report = scrub(json.loads(json.dumps(report, ensure_ascii=False, default=str)))
+        report["scrubbed"] = True
+
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, ensure_ascii=False, default=str)
 
@@ -327,6 +494,12 @@ def main() -> int:
     for row in report.get("try_create", []):
         print(f"  PLMCreate('{row['type']}'): {'OK' if row['ok'] else 'refused: ' + row['error'][:120]}")
     print(f"\nJSON written to: {args.out}")
+    if args.no_scrub:
+        print("NOT scrubbed (--no-scrub): it names your content. Do not commit it.")
+    else:
+        print("Scrubbed (best effort): titles, ids and part numbers are shown by shape only,")
+        print("also where an error text quotes them. PLM type names are kept. Skim it before")
+        print("sending; do not commit it to the repository.")
     return 1 if "fatal" in report else 0
 
 

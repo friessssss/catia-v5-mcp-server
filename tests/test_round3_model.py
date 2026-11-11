@@ -122,7 +122,7 @@ def test_inertia_on_named_body_reports_volume_and_source():
     body2 = Body("Body.2", 2000.0, (0, 0, 0), (20, 10, 10), shapes=("Pad.1",))
     _part, app, _service = make_part_with([main, body2], refuse_raw=True)
     tools = MeasurementTools(connected(app))
-    result = json.loads(tools.execute("catia_get_inertia", {"body_name": "Body.2", "density": 1000}))
+    result = tools.execute("catia_get_inertia", {"body_name": "Body.2", "density": 1000})["data"]
     assert result["body"] == "Body.2"
     assert result["volume_mm3"] == 2000.0
     # The raw body was refused; the Reference to it worked.
@@ -154,7 +154,7 @@ def test_empty_default_body_names_the_bodies_with_geometry_instead_of_zeros():
     body2 = Body("Body.2", 2000.0, (0, 0, 0), (20, 10, 10), shapes=("Pad.1",))
     _part, app, _ = make_part_with([main, body2])
     tools = MeasurementTools(connected(app))
-    result = json.loads(tools.execute("catia_get_inertia", {}))
+    result = tools.execute("catia_get_inertia", {})["data"]
     assert result["empty_body"] is True
     assert "Body.2" in result["hint"] and "'all'" in result["hint"]
     assert "volume_mm3" not in result
@@ -168,7 +168,7 @@ def test_inertia_all_bodies_sums_volume_and_mass():
     body2 = Body("Body.2", 3000.0, (10, 0, 0), (40, 10, 10), shapes=("Pad.2",))
     _part, app, _ = make_part_with([main, empty, body2])
     tools = MeasurementTools(connected(app))
-    result = json.loads(tools.execute("catia_get_inertia", {"body_name": "all", "density": 2000}))
+    result = tools.execute("catia_get_inertia", {"body_name": "all", "density": 2000})["data"]
     assert [b["body"] for b in result["bodies"]] == ["PartBody", "Body.2"]
     total = result["total"]
     assert total["body_count"] == 2
@@ -183,10 +183,10 @@ def test_bounding_box_named_and_all_bodies():
     body2 = Body("Body.2", 3000.0, (10, -5, 0), (40, 10, 12), shapes=("Pad.2",))
     _part, app, _ = make_part_with([main, body2])
     tools = MeasurementTools(connected(app))
-    named = json.loads(tools.execute("catia_get_bounding_box", {"body_name": "Body.2"}))
+    named = tools.execute("catia_get_bounding_box", {"body_name": "Body.2"})["data"]
     assert named["body"] == "Body.2"
     assert named["dimensions"] == {"length_x": 30.0, "length_y": 15.0, "length_z": 12.0}
-    every = json.loads(tools.execute("catia_get_bounding_box", {"body_name": "all"}))
+    every = tools.execute("catia_get_bounding_box", {"body_name": "all"})["data"]
     assert every["dimensions"] == {"length_x": 40.0, "length_y": 15.0, "length_z": 12.0}
     assert [b["body"] for b in every["bodies"]] == ["PartBody", "Body.2"]
     with pytest.raises(ObjectNotFound):
@@ -285,6 +285,7 @@ def _scaling_part(scales=True):
         if isinstance(obj, Affinity) and scales:
             origin = points[0].coords if points else (0, 0, 0)
             r = obj.ratios
+            layer.volume_mm3 *= r[0] * r[1] * r[2]
             layer.rebox(
                 [origin[i] + (layer.lo[i] - origin[i]) * r[i] for i in range(3)],
                 [origin[i] + (layer.hi[i] - origin[i]) * r[i] for i in range(3)],
@@ -308,8 +309,13 @@ def test_scale_body_uses_affinity2_and_raw_axis_origin():
         ("GetIDsOfNames", "AxisOrigin"),
         ("Invoke", 42, 0, 4, False, "ole-Point.1"),
     ]
-    assert "Verified by bounding box" in out
-    assert "20.0500" in out
+    assert "Verified by bounding box" in out["message"]
+    assert "20.0500" in out["message"]
+    assert out["data"]["feature"] == "Affinity.1" and out["data"]["body"] == "Body.2"
+    effects = out["data"]["effects"]
+    assert effects["verified"] is True
+    assert effects["bbox_after_mm"] == [100.0, 60.0, 20.05]
+    assert effects["volume_after_mm3"] == pytest.approx(1000.0 * ratio)
 
 
 def test_scale_body_with_coordinate_origin_and_ratios():
@@ -320,7 +326,8 @@ def test_scale_body_with_coordinate_origin_and_ratios():
         {"body_name": "Body.2", "ratios": [1.0, 2.0, 1.0], "origin": [0, 30, 0]},
     )
     assert points[0].coords == (0.0, 30.0, 0.0)
-    assert "100.0000 x 120.0000 x 20.0000" in out
+    assert "100.0000 x 120.0000 x 20.0000" in out["message"]
+    assert out["data"]["parameters"]["ratios"] == {"x": 1.0, "y": 2.0, "z": 1.0}
 
 
 def test_scale_body_reports_a_failed_bounding_box_check():
@@ -491,10 +498,10 @@ def test_all_bodies_skips_boolean_operands_to_avoid_double_counting():
     operand.InBooleanOperation = True
     _part, app, _ = make_part_with([main, operand])
     tools = MeasurementTools(connected(app))
-    result = json.loads(tools.execute("catia_get_inertia", {"body_name": "all"}))
+    result = tools.execute("catia_get_inertia", {"body_name": "all"})["data"]
     assert result["total"]["volume_mm3"] == 4000.0
     assert result["skipped_boolean_operands"] == ["Body.2"]
-    box = json.loads(tools.execute("catia_get_bounding_box", {"body_name": " ALL "}))
+    box = tools.execute("catia_get_bounding_box", {"body_name": " ALL "})["data"]
     assert box["skipped_boolean_operands"] == ["Body.2"]
 
 
@@ -504,8 +511,24 @@ def test_scale_body_with_capped_vertex_sweep_is_not_verified_not_failed(monkeypa
     monkeypatch.setattr(measure_module, "BOX_VERTEX_CAP", 4)
     _part, app, _layer, created, _points = _scaling_part(scales=False)
     tools = PartDesignTools(connected(app))
+    # Neither check is available: the vertex sweep is capped and the volume
+    # cannot be measured.
+    monkeypatch.setattr(tools, "_volume", lambda part, body: None)
     out = tools.execute("catia_scale_body", {"body_name": "Body.2", "axis": "z", "ratio": 1.1})
-    assert created and "NOT verified" in out
+    assert created and "NOT verified" in out["message"]
+    assert out["data"]["effects"]["verified"] is False
+    assert any("NOT verified" in w for w in out["warnings"])
+
+
+def test_scale_body_with_capped_vertex_sweep_is_still_judged_by_volume(monkeypatch):
+    import catia_mcp.measure as measure_module
+
+    monkeypatch.setattr(measure_module, "BOX_VERTEX_CAP", 4)
+    _part, app, _layer, _created, _points = _scaling_part(scales=False)
+    tools = PartDesignTools(connected(app))
+    with pytest.raises(CATIAToolError, match="Volume check FAILED") as info:
+        tools.execute("catia_scale_body", {"body_name": "Body.2", "axis": "z", "ratio": 1.1})
+    assert info.value.code == "WRONG_GEOMETRY_EFFECT" and info.value.modified is True
 
 
 def test_refresh_display_is_re_enabled_when_the_toggle_fails(monkeypatch, tmp_path):

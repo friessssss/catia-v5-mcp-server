@@ -9,7 +9,6 @@ prove live CATIA behavior.
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +40,14 @@ def _code(result) -> str | None:
     return (result.structuredContent or {}).get("code")
 
 
+def _message(result) -> str:
+    return result.structuredContent["message"]
+
+
+def _data(result) -> dict:
+    return result.structuredContent["data"]
+
+
 class Rig:
     """Server on one platform with a part, a measurable body volume and a
     selection whose Delete records what was removed from the tree."""
@@ -52,7 +59,7 @@ class Rig:
         self.volume = VolumeService(volume_mm3)
         self.selection = Selection()
         self.deleted: list = []
-        self.selection.Delete = lambda: self.deleted.extend(self.selection.items)
+        self.selection.Delete = self._delete
         if platform == PLATFORM_V5:
             spa = (
                 SimpleNamespace(GetMeasurable=lambda ref: SimpleNamespace(Volume=self.volume.volume_mm3 / 1e9))
@@ -75,6 +82,13 @@ class Rig:
         self.server = CATIAMCPServer()
         self.server.connection.app = app
         self.server.connection.platform = platform
+
+    def _delete(self) -> None:
+        """Record the deleted objects and take them out of the body, as
+        CATIA does: a removal is only reported after it was read back."""
+        self.deleted.extend(self.selection.items)
+        for body in self.part.Bodies.items:
+            body.Shapes.items[:] = [s for s in body.Shapes.items if s not in self.selection.items]
 
     def call(self, name: str, arguments: dict | None = None):
         return run(_call(self.server, name, arguments))
@@ -111,7 +125,12 @@ def test_failed_fillet_update_deletes_the_feature(rig):
     r = rig()
     r.part.MainBody.Shapes.append(SimpleNamespace(Name="Pad.1"))
     fillet = SimpleNamespace(Name="EdgeFillet.1")
-    r.part.ShapeFactory.AddNewSolidEdgeFilletWithConstantRadius = lambda target, prop, radius: fillet
+
+    def add_fillet(target, prop, radius):
+        r.part.MainBody.Shapes.append(fillet)  # CATIA lists the new feature in its body
+        return fillet
+
+    r.part.ShapeFactory.AddNewSolidEdgeFilletWithConstantRadius = add_fillet
 
     def update(obj):
         raise RuntimeError("Update error: radius too large")
@@ -119,11 +138,12 @@ def test_failed_fillet_update_deletes_the_feature(rig):
     r.part.UpdateObject = update
     result = r.call("catia_fillet", {"radius": 50})
     assert result.isError
-    assert _code(result) == "FEATURE_UPDATE_FAILED"
+    assert _code(result) == "UPDATE_FAILED"
     assert result.structuredContent["effects"]["modified"] is None
     assert r.deleted == [fillet]
     message = result.structuredContent["message"]
     assert "EdgeFillet.1" in message and "removed from the tree" in message
+    assert _data(result)["removed"] is True and fillet not in r.part.MainBody.Shapes.items
     assert r.selection.items == []  # selection left clean
 
 
@@ -138,7 +158,7 @@ def test_failed_chamfer_that_cannot_be_deleted_says_so(rig):
 
     r.selection.Delete = refuse
     result = r.call("catia_chamfer", {"length": 2})
-    assert _code(result) == "FEATURE_UPDATE_FAILED"
+    assert _code(result) == "UPDATE_FAILED"
     message = result.structuredContent["message"]
     assert "could NOT be removed" in message and "catia_delete_feature" in message
 
@@ -168,7 +188,7 @@ def test_groove_failing_both_updates_is_removed(rig):
     r.part.UpdateObject = lambda obj: (_ for _ in ()).throw(RuntimeError("E_FAIL"))
     r.part.Update = lambda: (_ for _ in ()).throw(RuntimeError("E_FAIL"))
     result = r.call("catia_groove", {})
-    assert _code(result) == "FEATURE_UPDATE_FAILED"
+    assert _code(result) == "UPDATE_FAILED"
     assert r.deleted == [groove]
 
 
@@ -201,7 +221,19 @@ def test_pad_reports_the_added_volume(rig):
     pads = _pad_rig(r, 1000.0)
     result = r.call("catia_pad", {"height": 10})
     assert not result.isError, _text(result)
-    assert _text(result) == "Pad 'Pad.1' created: 10 mm (normal). Added 1000.0 mm3 (240000.0 -> 241000.0)."
+    assert _message(result) == "Pad 'Pad.1' created: 10 mm (normal). Added 1000.0 mm3 (240000.0 -> 241000.0)."
+    data = _data(result)
+    assert data["feature"] == "Pad.1" and data["type"] == "Pad" and data["sketch"] == "Sketch.1"
+    assert data["parameters"]["height_mm"] == 10
+    assert data["effects"] == {
+        "volume_before_mm3": 240000.0,
+        "volume_after_mm3": 241000.0,
+        "volume_delta_mm3": 1000.0,
+        "verified": True,
+    }
+    effects = result.structuredContent["effects"]
+    assert effects["modified"] is True and effects["volume_delta_mm3"] == 1000.0
+    assert effects["topology_generation_after"] == effects["topology_generation_before"] + 1
     assert len(pads) == 1
 
 
@@ -229,7 +261,8 @@ def test_pad_without_volume_measurement_says_so(rig):
     _pad_rig(r, 1000.0)
     result = r.call("catia_pad", {"height": 10})
     assert not result.isError, _text(result)
-    assert "volume verification unavailable" in _text(result)
+    assert any("volume verification unavailable" in w for w in result.structuredContent["warnings"])
+    assert _data(result)["effects"]["verified"] is False
 
 
 class _ParamOnlyPad:
@@ -412,8 +445,11 @@ def test_list_features_reports_type_information_then_falls_back(rig):
         Hole("Hole.9"),  # Hole.Type is the CatHoleType enum, not a type name
     ])
     result = r.call("catia_list_features")
-    features = json.loads(_text(result))
+    assert not result.isError and result.structuredContent["effects"]["modified"] is False
+    features = _data(result)["features"]
     assert [f["type"] for f in features] == ["Pad", "Hole", "EdgeFillet", "Hole"]
+    assert [f["index"] for f in features] == [1, 2, 3, 4]
+    assert {f["body"] for f in features} == {"PartBody"}
 
 
 # ── Open sketch ──

@@ -23,13 +23,24 @@ passes there, and report what fails.
 CATIA V5 behavior is unchanged, with one fix: component positions are now
 read correctly (see the changelog).
 
+**0.4.0 is not validated live.** The paragraph above describes 0.3.0. The
+0.4.0 overhaul changed almost every tool's result shape and added the
+topology tokens, the drawing text layer, model state, dialog handling, the
+assembly rework and the platform web services. All of it passes the offline
+suite; none of it has been run on 3DEXPERIENCE (or V5) yet. Use
+[TESTING-3DX.md](TESTING-3DX.md) to validate it, and treat every statement
+below that is not marked "live" as unconfirmed for 0.4.0. The platform web
+services are a separate layer: [platform.md](platform.md).
+
 ## Setup
 
 1. Start the native CATIA app from the 3DEXPERIENCE launcher, log in, and
    pick the collaborative space you want new content to go to.
 2. Start the MCP server as usual (`python -m catia_mcp` or `catia-mcp`).
-3. Call `catia_connect`. It attaches to `CATIA.Application`, which
-   3DEXPERIENCE registers like V5, and reports the detected platform.
+3. Call `catia_status`. The server attaches by itself to
+   `CATIA.Application`, which 3DEXPERIENCE registers like V5, and reports the
+   detected platform, the active editor, the write target and the session
+   health.
 
 The platform is detected from the object model (session services and
 editors exist only on 3DEXPERIENCE). Force it with `--platform 3dx` or the
@@ -64,20 +75,42 @@ late-bound COM.
 | `catia_new_part` | Tries a 3D Part, falls back to a 3D Shape when refused (`plm_type` forces one). Title goes to `V_Name`. In session only until saved. |
 | `catia_new_product` | Physical Product (`VPMReference`); refused without the matching licence/role. |
 | `catia_save_document` | Saves the **active editor's** content to the database. No Save As. |
-| `catia_close_document` | Closes the active window; unsaved changes are discarded unless `save=true`. |
-| `catia_open_document` | Works only where the installation still exposes `Documents.Open`; otherwise use `catia_open_from_database`. |
-| `catia_search_database`, `catia_open_from_database` | Search by title (`V_Name`) or another attribute, `*` wildcards. Opening refuses to guess between several matches: pass `revision` or `index`. |
+| `catia_close_document` | No documented member says whether an editor is modified, so "clean" is never assumed: the call fails with `UNSAVED_CHANGES` unless `save=true` or `discard_changes=true` is passed. |
+| `catia_open_document` | V5 only. On 3DEXPERIENCE it fails with `UNSUPPORTED_CAPABILITY` without calling CATIA; use `catia_open_from_database`. |
+| `catia_search_database`, `catia_open_from_database` | Search by title (`V_Name`) or another attribute, `*` wildcards, paged with `offset`. Open by exactly one of `title`, `plm_external_id` (exact) or `physical_id` (32 hex). Opening refuses to guess between several matches: pass `revision` or `index`. A physical id is used only when it reads back as a match, or when a control search with a different id shows that the criterion filters. `data.revision_verified` says whether the opened revision was confirmed; a revision other than the one asked for is never opened (`OBJECT_NOT_FOUND`). |
+| `catia_list_documents`, `catia_save_document` | Each editor reports `is_modified` as true or null, never false. The save preview and result name the child references loaded in the editor (never-saved and protected ones flagged); which saved children are modified cannot be read. |
+| Faces and edges | `catia_list_faces` / `catia_list_edges` / `catia_list_vertices` return tokens with geometry. On a multi-feature body the edge search is rooted at the body (`CGMEdge`), so earlier features' edges are reachable. A token is refused with `STALE_TOPOLOGY_TOKEN` once the solid changed. |
 | `catia_get_plm_attributes`, `catia_set_plm_attributes` | Attributes of the object in the active editor. Writes stay in session until saved; your role and data model decide what is writable. |
 | `catia_hole` | `AddNewHoleFromSketch` ignores its depth argument on R428 (the bottom limit stays 10 mm), so the server sets `BottomLimit.Dimension.Value` and reads it back (on V5 too; a depth that does not take fails with `WRONG_GEOMETRY_EFFECT`). The body volume is measured before and after. A hole that removes nothing (live: sketched on the XY plane at the pad's bottom face, it drilled into air) is reversed once with `Hole.Reverse()` and measured again; if it still removes nothing the call fails with `FEATURE_NO_EFFECT`, leaving the hole in the tree. The result reports the removed volume. |
 | `catia_user_pattern` | A Hole seed is refused with `UNSUPPORTED_CAPABILITY` before anything is created. On R428 CATIA rejects a user pattern of a sketch-positioned Hole on update. The missing input is probably the anchor point, but `DSYAutomation.chm` R428 types `UserPattern.AnchorPoint` only as `CATIABase`, with no `SetAnchorPoint` and no example, so no deterministic anchor is established. Cut circles with `catia_pocket` instead, or create one hole per position. Other seeds use the V5 recipe. |
 | `catia_circ_pattern` | The V5 donor-document recipe needs files; on 3DEXPERIENCE the rotation axis is a GSD line kept in a `MCP_Construction` geometrical set of the part. |
 | Measurement | Through `MeasurableService` / `InertiaService`. The `CATMeasurableType` codes are read from the installation's type library and picked by name (`GetMeasurable` returns whatever type is asked for). Minimum distance is `MeasurableBetween.DistanceMinTo`, which also returns the closest points. See units below. |
-| `catia_list_components`, `catia_move_component`, `catia_get_product_tree` | Occurrences and instance positions. |
-| `catia_insert_existing_component`, `catia_add_new_part` | The automation API lost its add/remove structure methods after 2013x, so the server opens (or creates) the component in its own editor, copies its root, pastes it under the active product's root, and checks that exactly one child was added. Nothing is rolled back if the check fails. |
+| `catia_list_components`, `catia_get_product_tree` | Flat, paged pre-order rows with path, depth, reference info and relative position; the absolute position is computed by composing positions from the root, not read from CATIA. |
+| `catia_move_component`, `catia_remove_component` | Relative move or absolute placement (`position_matrix`, 12 values), read back; removal through the editor selection, verified by the parent's child count. An instance inside a sub-assembly needs `allow_nested=true`: the edit changes that sub-assembly for every assembly using it, so the write guard checks the sub-assembly's owner and maturity (`target_id` may name it or the active root). |
+| `catia_check_interference` | Always a bounding-box pre-check on 3DEXPERIENCE (`PRECHECK_ONLY`, `is_clash_result=false`): it can rule pairs out, it cannot prove a clash. |
+| `catia_insert_existing_component`, `catia_add_new_part` | The automation API lost its add/remove structure methods after 2013x, so the server opens (or creates) the component in its own editor, copies its root, pastes it under the active product's root, and checks that exactly one child was added. Nothing is rolled back if the check fails. `catia_insert_existing_component` reports `data.revision_verified` (pass `allow_unverified=true` to insert when the revision cannot be confirmed) and `data.source_was_already_open`; it never closes a window it did not open and refuses to insert the active product into itself. |
 | Putting an existing 3D Shape into a 3D Part / product | No tool. Live on R428 SP6: pasting the shape under the product root is refused, and `VPMRepInstances.Add` exists in the type library but is undocumented and refused. The shape's **geometry** can be copied into the 3D Part's own shape: copy its body, then `Selection.PasteSpecial "CATPrtResultWithOutLink"` on the target Part. `"CATPrtResult"` (as result with link) does not create a link between two shapes from a script; `DSYAutomation.chm` says such links "must be done interactively", and a live propagation test confirmed the pasted solid did not follow its source. |
-| Assembly constraints | Not available: 3DEXPERIENCE uses engineering connections, which the documented automation API does not create. `catia_list_constraints` lists engineering connections. |
+| Assembly constraints, `catia_add_component` | Not available: 3DEXPERIENCE uses engineering connections, which the documented automation API does not create. The four constraint tools and `catia_add_component` fail with `UNSUPPORTED_CAPABILITY` before any COM call. `catia_list_constraints` lists the root's engineering connections. |
 | `catia_export` | `UNSUPPORTED_CAPABILITY`: `DSYAutomation.chm` documents no file export for database content, and on R428 the compatibility document refuses `ExportData`. Use CATIA's Export command (STEP needs the ST1 licence). Screenshots work. On both platforms an export only succeeds once the file is verified on disk. |
 | Drawings | `catia_new_drawing` creates a Drawing; texts, tables and dimensions keep the V5 API. Generative views use the `DrawingDefineGenView` factory, whose `Define*` functions take the anchor (`iXPos`, `iYpos`) first and `iViewStyle`, `iComputeUpdate`, `iViewProp` (from `GetSessionService("CATDrawingGenService").DrawingGenViewProp`) last. The server reads the signature from the type library and binds arguments **by parameter name**, refusing with the discovered signature before calling when a name is unknown. Front views project product instances: the server passes the product's root occurrence (also for a 3D Shape edited inside a product, which `part_name` can name by the product's title). A standalone 3D Shape is refused with `UNSUPPORTED_CAPABILITY`, because CATIA silently creates no view for it. Face-driven and single-body views are V5-only. Generated (projected) edges are not exposed to automation (live R428: a selection search returns them as the view itself, without a reference), so associative dimensions come only from `catia_drawing_generate_dimensions`. On R428 that generated sketch constraints **and** Pad/Pocket lengths (live: hole depth 20 and block height 40 in a section view, the hole's radius constraint as R4 in the front view). The API has no diameter constraint type, and `DrawingDimension.DimType` is read-only, so a hole shows as R, not Ø. A pasted solid without history generates nothing. |
+
+### Drawing text (0.4.0, relayed from a live session, not reproduced)
+
+Two rules reported from live R428 use shape the 0.4.0 drawing text tools:
+
+- Character positions in `SetParameterOnSubString` / `GetParameterOnSubString`
+  are **1-based**. A 0-based start frames the character before the one meant.
+- Assigning `DrawingText.Text` **wipes the character formatting** of the whole
+  text (frames, bold, colour set on a substring).
+
+`catia_drawing_edit_text`, `catia_drawing_set_table_cell` and
+`catia_drawing_link_attribute` therefore snapshot the formatting, write the
+content and replay the formatting, and report lost formatting as a failure.
+`catia_drawing_format_text` addresses a substring or a 1-based range. The
+`CatTextProperty` values are read from the installation's type library; none
+is hard-coded. All of this is tested against doubles that implement the two
+rules above. `scripts/probe_drawing_text.py` checks them on a real
+installation; run it before relying on these tools.
 
 ### Drafting behaviors observed on R428
 
@@ -100,11 +133,20 @@ features must account for them.
 Saving writes to the shared 3DSpace database, visible to colleagues
 according to your collaborative space. No tool saves implicitly: new parts,
 attribute changes and edits stay in the session until `catia_save_document`
-(or `catia_close_document` with `save=true`). `scripts/live_smoke_test.py`
+(or `catia_close_document` with `save=true`). `catia_save_document` with
+`preview=true` shows what a save would write.
+
+Writes into existing content go through the write guard: a target that
+belongs to another user, is Frozen / Released / Obsolete, or cannot be
+identified is refused with `WRITE_PROTECTED` unless the call passes
+`allow_protected_write=true`. Passing the `target_id` from
+`catia_status.write_target` makes a write fail with `TARGET_MISMATCH` when
+another window is in front. `scripts/live_smoke_test.py`
 saves nothing unless run with `--save`.
 
-`catia_run_script` runs arbitrary VBScript inside CATIA with your rights,
-so it is off unless the server starts with `--allow-scripts`.
+`catia_run_python` and `catia_run_script` run arbitrary code with your
+rights. They are on for stdio and a loopback service, and off when the
+server listens on the network unless it starts with `--allow-scripts`.
 
 ## Licences and roles
 

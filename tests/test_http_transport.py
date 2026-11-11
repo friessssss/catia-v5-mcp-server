@@ -97,7 +97,10 @@ def test_authenticated_client_lists_tools_and_gets_structured_errors(monkeypatch
         ):
             await session.initialize()
             tools = await session.list_tools()
-            assert len(tools.tools) == 147
+            # The default listing is the core toolset; every registered tool
+            # stays callable by name.
+            assert len(tools.tools) == len(mcp_server.listed_names("core"))
+            assert 30 <= len(tools.tools) < len(mcp_server._tool_router)
             result = await session.call_tool("catia_list_documents", {})
             assert result.isError is True
             assert result.structuredContent["code"] == "COM_ERROR"

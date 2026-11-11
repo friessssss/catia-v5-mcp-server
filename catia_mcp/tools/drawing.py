@@ -16,6 +16,17 @@ placement, dimension texts, table cells, PLM attribute links and template
 copy/paste follow recipes field-proven on 3DEXPERIENCE R428 SP6
 (field report 2026-11-02; kept outside the repository).
 
+0.4.0: every text content write (catia_drawing_edit_text, set_table_cell,
+link_attribute, add_text) goes through catia_mcp.drawing_text, because on
+R428 assigning DrawingText.Text wipes the text's character formatting and
+substring positions are 1-based (live finding). The tools converted in that
+release return operation_result envelopes and take 'sheet' to work on a
+sheet other than the active one. The view tools added with it (set_view,
+update, isometric view), sheet management and catia_drawing_export_pdf use
+V5 automation members that are UNVERIFIED on 3DEXPERIENCE: each is
+feature-detected, read back, and refused with UNSUPPORTED_CAPABILITY when
+missing.
+
 3DEXPERIENCE: a drawing is created with PLMNewService ("Drawing") and the
 editor's ActiveObject is a DrawingRoot (Sheets, ActiveSheet) instead of a
 DrawingDocument. Texts, tables and dimensions keep the V5 API. Generative
@@ -41,6 +52,7 @@ import re
 import time
 from typing import Any, ClassVar
 
+from catia_mcp import drawing_text
 from catia_mcp.automation import (
     call_out_object,
     call_out_values,
@@ -51,6 +63,7 @@ from catia_mcp.automation import (
     safe_get,
 )
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.drawing_model import TEXT_FRAMES, text_frame_name
 from catia_mcp.errors import (
     AmbiguousTarget,
     CATIAToolError,
@@ -63,6 +76,8 @@ from catia_mcp.errors import (
 from catia_mcp.introspect import method_params
 from catia_mcp.plm import PLMSession
 from catia_mcp.references import search_final_topology
+from catia_mcp.results import operation_result
+from catia_mcp.tools._contract import READ, WRITE, explicit, hints
 from catia_mcp.tools.measurement import read_measurable_array
 
 # DefineFrontView takes the two sheet-plane axis vectors expressed in the
@@ -232,6 +247,14 @@ def _sheet_to_view(view: Any, sheet_x: float | None, sheet_y: float | None) -> t
     return out[0], out[1], notes
 
 
+def amend_error(error: CATIAToolError, note: str, modified: bool | None) -> CATIAToolError:
+    """The same typed error (class and code kept) with a note on what became
+    of the object it was raised for, and the matching `modified` state."""
+    error.args = (f"{error} {note}",)
+    error.modified = modified
+    return error
+
+
 def _coords_mode(args: dict[str, Any]) -> str:
     mode = str(args.get("coords") or "view").strip().lower()
     if mode not in ("view", "sheet"):
@@ -290,6 +313,22 @@ class _Lazy:
         self.resolve = resolve
 
 
+# MCP hints of the tools whose definitions do not carry their own.
+_HINTS = {
+    "catia_new_drawing": WRITE,
+    "catia_drawing_list_views": READ,
+    "catia_drawing_list_view_geometry": READ,
+    # refresh (the default) regenerates the views: not a read.
+    "catia_drawing_list_dimensions": hints(False, idempotent=True),
+    "catia_drawing_add_view": WRITE,
+    "catia_drawing_projection_view": WRITE,
+    "catia_drawing_section_view": WRITE,
+    "catia_drawing_detail_view": WRITE,
+    "catia_drawing_add_dimension": WRITE,
+    "catia_drawing_generate_dimensions": WRITE,
+    "catia_drawing_apply_template": WRITE,
+}
+
 class DraftingTools:
     """Tools for CATIA drawings (generative drafting), V5 and 3DEXPERIENCE."""
 
@@ -298,6 +337,9 @@ class DraftingTools:
         self.plm = PLMSession(connection)
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
+        return explicit(self._tool_definitions(), _HINTS)
+
+    def _tool_definitions(self) -> list[dict[str, Any]]:
         return [
             {
                 "name": "catia_new_drawing",
@@ -330,6 +372,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "view_name": {
                             "type": "string",
                             "description": "View to inspect (default: last view of the active sheet)",
@@ -349,6 +395,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "type": {
                             "type": "string",
                             "enum": ["distance", "length", "angle", "radius", "diameter"],
@@ -437,6 +487,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "view_name": {
                             "type": "string",
                             "description": "View to inspect (default: last view of the active sheet)",
@@ -466,6 +520,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "direction": {
                             "type": "string",
                             "enum": ["right", "left", "top", "bottom", "rear"],
@@ -498,6 +556,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "profile": {
                             "type": "array",
                             "items": {"type": "number"},
@@ -536,6 +598,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "center_x": {"type": "number", "description": "Circle center X in parent view coordinates (mm)"},
                         "center_y": {"type": "number", "description": "Circle center Y in parent view coordinates (mm)"},
                         "radius": {"type": "number", "description": "Circle radius (mm)"},
@@ -549,76 +615,11 @@ class DraftingTools:
                 },
             },
             {
-                "name": "catia_drawing_add_text",
-                "description": (
-                    "Add a text annotation to a drawing view (DrawingTexts.Add). "
-                    "By default (coords='view') x / y are VIEW units: model mm from "
-                    "the view's axis origin (xAxisData, yAxisData), i.e. sheet "
-                    "distance / view scale, NOT from the view's position. Pass "
-                    "coords='sheet' to give paper mm and let the tool convert "
-                    "(field-proven formula on R428 SP6). Use the sheet's Background "
-                    "view for title block text (there both frames coincide)."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string", "description": "Text content"},
-                        "x": {"type": "number", "description": "X in mm (frame per 'coords')"},
-                        "y": {"type": "number", "description": "Y in mm (frame per 'coords')"},
-                        "coords": _COORDS_PROPERTY,
-                        "view_name": {
-                            "type": "string",
-                            "description": "Target view (default: last view; use 'Background View' for frames and title blocks)",
-                        },
-                    },
-                    "required": ["text", "x", "y"],
-                },
-            },
-            {
-                "name": "catia_drawing_add_table",
-                "description": (
-                    "Add a table to a drawing view (DrawingTables.Add) and "
-                    "optionally fill its cells. Building block for title "
-                    "blocks, revision tables and BOMs: pass 'cells' as rows "
-                    "of strings, optional per-column widths, and the "
-                    "Background View as target for sheet-level tables. x / y are "
-                    "view units (from the view's axis origin, divided by its scale) "
-                    "unless coords='sheet' (paper mm, converted by the tool)."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "x": {"type": "number", "description": "Table X in mm (frame per 'coords')"},
-                        "y": {"type": "number", "description": "Table Y in mm (frame per 'coords')"},
-                        "coords": _COORDS_PROPERTY,
-                        "rows": {"type": "integer", "description": "Number of rows"},
-                        "columns": {"type": "integer", "description": "Number of columns"},
-                        "row_height": {"type": "number", "description": "Row height in mm (default 8)"},
-                        "column_width": {"type": "number", "description": "Column width in mm (default 40)"},
-                        "cells": {
-                            "type": "array",
-                            "items": {"type": "array", "items": {"type": "string"}},
-                            "description": "Optional cell contents, row-major, e.g. [[\"Part\", \"Qty\"], [\"Bracket\", \"2\"]]",
-                        },
-                        "column_widths": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "description": "Optional per-column widths in mm (0 = automatic)",
-                        },
-                        "view_name": {
-                            "type": "string",
-                            "description": "Target view (default: last view; use 'Background View' for title blocks)",
-                        },
-                    },
-                    "required": ["x", "y", "rows", "columns"],
-                },
-            },
-            {
                 "name": "catia_drawing_list_views",
                 "description": (
                     "List the sheets of the active drawing and the views of each sheet "
-                    "(name, role main/background/user, position, scale, generative or "
-                    "not), to pick view_name / parent_view values. 'main' and "
+                    "(name, role main/background/user, position, scale, rotation, lock "
+                    "state, generative or not), to pick view_name / parent_view / sheet values. 'main' and "
                     "'background' are accepted as view_name aliases."
                 ),
                 "inputSchema": {"type": "object", "properties": {}},
@@ -640,6 +641,10 @@ class DraftingTools:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "sheet": {
+                            "type": "string",
+                            "description": "Sheet to work on (default: the active sheet)",
+                        },
                         "part_name": {
                             "type": "string",
                             "description": (
@@ -707,9 +712,624 @@ class DraftingTools:
                 },
             },
             *self._layout_tool_definitions(),
+            *self._structured_tool_definitions(),
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    # ── definitions of the structured (0.4.0) drafting tools ──
+
+    def _structured_tool_definitions(self) -> list[dict[str, Any]]:
+        def hints(title: str, *, destructive: bool = False, idempotent: bool = False) -> dict[str, Any]:
+            return {
+                "title": title, "readOnlyHint": False, "destructiveHint": destructive,
+                "idempotentHint": idempotent, "openWorldHint": False,
+            }
+
+        def schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+            out: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
+            if required:
+                out["required"] = required
+            return out
+
+        sheet = {
+            "sheet": {
+                "type": "string",
+                "description": "Sheet holding the view (default: the active sheet)",
+            },
+        }
+        dimension_target = {
+            "view_name": {
+                "type": "string",
+                "description": "View holding the dimension (default: last view of the sheet)",
+            },
+            **sheet,
+            "dimension_index": {
+                "type": "integer",
+                "description": "1-based index from catia_drawing_list_dimensions",
+            },
+            "dimension_name": {"type": "string", "description": "Dimension name (instead of the index)"},
+        }
+        table_target = {
+            "view_name": {
+                "type": "string",
+                "description": "View holding the table (default: the sheet's Background view)",
+            },
+            **sheet,
+            "table_index": {"type": "integer", "description": "1-based table index in the view (default 1)"},
+            "table_name": {"type": "string", "description": "Table name (instead of the index)"},
+        }
+        text_target = {
+            "view_name": {
+                "type": "string",
+                "description": "View holding the text (default: the sheet's Background view)",
+            },
+            **sheet,
+            "text_index": {"type": "integer", "description": "1-based text index in the view"},
+            "text_name": {"type": "string", "description": "Text name (instead of the index)"},
+        }
+        frames = sorted(TEXT_FRAMES)
+        character_properties = {
+            "bold": {"type": "boolean"},
+            "italic": {"type": "boolean"},
+            "underline": {"type": "boolean"},
+            "strikethrough": {"type": "boolean"},
+            "overline": {"type": "boolean"},
+            "superscript": {"type": "boolean"},
+            "subscript": {"type": "boolean"},
+            "frame": {
+                "type": "string", "enum": frames,
+                "description": "Frame around these characters (none removes it)",
+            },
+            "color": {
+                "type": "string", "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$",
+                "description": "Text colour as #RRGGBB",
+            },
+            "font_name": {"type": "string", "minLength": 1, "description": "Font, e.g. 'DS ISO 1 (OpenType)'"},
+            "font_size": {"type": "number", "exclusiveMinimum": 0, "description": "Text height in mm"},
+        }
+        format_object = {
+            "type": "object",
+            "properties": character_properties,
+            "additionalProperties": {"type": "integer"},
+            "minProperties": 1,
+            "description": (
+                "Character properties. Besides the named ones, a CatTextProperty member name of "
+                "the installation or a numeric id may be given with an integer value."
+            ),
+        }
+        runs = {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "integer", "minimum": 1, "description": "First character, 1-BASED"},
+                    "length": {"type": "integer", "minimum": 1, "description": "Number of characters"},
+                    "whole_text": {"type": "boolean", "description": "Apply to the whole text instead of a range"},
+                    "properties": format_object,
+                },
+                "required": ["properties"],
+                "additionalProperties": False,
+            },
+            "description": (
+                "Formatting of character ranges: [{start, length, properties}] with 1-BASED start "
+                "(the first character is 1), or {whole_text: true, properties}."
+            ),
+        }
+        mapping = {
+            "type": "string",
+            "enum": ["match", "prefix", "proportional"],
+            "description": (
+                "How the old formatting is carried onto the new content: 'match' (default) keeps "
+                "it on the stretches that did not change and gives replaced characters the format "
+                "of what they replace; 'prefix' keeps it by character position; 'proportional' "
+                "scales the formatted ranges to the new length. Characters inserted or appended "
+                "(match, prefix) take the font, weight, style and colour of the character before "
+                "them but never its frame: frame them with 'runs' or catia_drawing_format_text. "
+                "data lists them under 'inherited'."
+            ),
+        }
+        preserve = {
+            "type": "boolean",
+            "description": (
+                "Default true: the formatting is read before and put back after the write. false "
+                "writes the content only and lets CATIA reset the formatting."
+            ),
+        }
+        anchors = list(drawing_text.ANCHOR_MEMBERS)
+        controls = {
+            "frame": {
+                "type": "string", "enum": frames,
+                "description": "Frame around the whole text (DrawingText.FrameType; field-proven on R428 SP6)",
+            },
+            "anchor": {
+                "type": "string", "enum": anchors,
+                "description": "Which point of the text sits at x / y (DrawingText.AnchorPosition; unverified on 3DEXPERIENCE, read back)",
+            },
+            "angle": {
+                "type": "number",
+                "description": "Text rotation in degrees, counter-clockwise (DrawingText.Angle; unverified on 3DEXPERIENCE, read back)",
+            },
+            "wrapping_width": {
+                "type": "number", "minimum": 0,
+                "description": "Width in mm at which the text wraps; 0 = no wrapping (DrawingText.WrappingWidth; unverified, read back)",
+            },
+            "leader": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "X of the point the leader points at (frame per 'coords')"},
+                    "y": {"type": "number", "description": "Y of that point"},
+                },
+                "required": ["x", "y"],
+                "additionalProperties": False,
+                "description": "Add a leader from the text to this point (DrawingText.Leaders.Add; unverified on 3DEXPERIENCE)",
+            },
+            "name": {"type": "string", "minLength": 1, "description": "Name for the text"},
+        }
+        preservation = (
+            "On 3DEXPERIENCE R428 rewriting a text's content wipes its character formatting "
+            "(frames, colours, bold, fonts); this tool reads the formatting first and puts it back "
+            "with 1-based character positions, then reads it back. If the formatting cannot be "
+            "read on this release the write is refused with UNSUPPORTED_CAPABILITY unless "
+            "preserve_format=false; formatting that could not be restored fails with "
+            "WRONG_GEOMETRY_EFFECT and lists what was lost."
+        )
+        return [
+            {
+                "name": "catia_drawing_add_text",
+                "description": (
+                    "Add a text annotation to a drawing view (DrawingTexts.Add), optionally with "
+                    "font, frame, anchor, rotation, wrapping width, a leader and per-range "
+                    "formatting. By default (coords='view') x / y are VIEW units: model mm from "
+                    "the view's axis origin (xAxisData, yAxisData), i.e. sheet distance / view "
+                    "scale, NOT from the view's position. Pass coords='sheet' to give paper mm "
+                    "and let the tool convert (field-proven formula on R428 SP6). Use the "
+                    "sheet's Background view for title block text (there both frames coincide). "
+                    "Everything set is read back; if styling fails the new text is removed again."
+                ),
+                "annotations": hints("Add drawing text"),
+                "inputSchema": schema({
+                    "text": {"type": "string", "minLength": 1, "description": "Text content"},
+                    "x": {"type": "number", "description": "X in mm (frame per 'coords')"},
+                    "y": {"type": "number", "description": "Y in mm (frame per 'coords')"},
+                    "coords": _COORDS_PROPERTY,
+                    "view_name": {
+                        "type": "string",
+                        "description": "Target view (default: last view; use 'Background View' for frames and title blocks)",
+                    },
+                    **sheet,
+                    "font_name": character_properties["font_name"],
+                    "font_size": character_properties["font_size"],
+                    "format": {**format_object, "description": "Character properties for the WHOLE text. " + format_object["description"]},
+                    "runs": runs,
+                    **controls,
+                }, ["text", "x", "y"]),
+            },
+            {
+                "name": "catia_drawing_add_table",
+                "description": (
+                    "Add a table to a drawing view (DrawingTables.Add) and optionally fill its "
+                    "cells; every filled cell is read back. Building block for title blocks, "
+                    "revision tables and BOMs: pass 'cells' as rows of strings, optional "
+                    "per-column widths, and the Background View as target for sheet-level tables. "
+                    "x / y are view units (from the view's axis origin, divided by its scale) "
+                    "unless coords='sheet' (paper mm, converted by the tool). 'cells' and "
+                    "'column_widths' must fit rows x columns."
+                ),
+                "annotations": hints("Add drawing table"),
+                "inputSchema": schema({
+                    "x": {"type": "number", "description": "Table X in mm (frame per 'coords')"},
+                    "y": {"type": "number", "description": "Table Y in mm (frame per 'coords')"},
+                    "coords": _COORDS_PROPERTY,
+                    "rows": {"type": "integer", "minimum": 1, "description": "Number of rows"},
+                    "columns": {"type": "integer", "minimum": 1, "description": "Number of columns"},
+                    "row_height": {"type": "number", "description": "Row height in mm (default 8)"},
+                    "column_width": {"type": "number", "description": "Column width in mm (default 40)"},
+                    "cells": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                        "description": "Optional cell contents, row-major, e.g. [[\"Part\", \"Qty\"], [\"Bracket\", \"2\"]]",
+                    },
+                    "column_widths": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Optional per-column widths in mm",
+                    },
+                    "view_name": {
+                        "type": "string",
+                        "description": "Target view (default: last view; use 'Background View' for title blocks)",
+                    },
+                    **sheet,
+                }, ["x", "y", "rows", "columns"]),
+            },
+            {
+                "name": "catia_drawing_set_sheet",
+                "description": (
+                    "Set up a drawing sheet: paper size, orientation, projection "
+                    "method and scale, then read the values back. Field-proven on "
+                    "R428 SP6: PaperSize A0-A3, Orientation landscape, "
+                    "ProjectionMethod third angle. The frame and title block are "
+                    "NOT resized: set the sheet before catia_drawing_apply_template."
+                ),
+                "annotations": hints("Set up drawing sheet", idempotent=True),
+                "inputSchema": schema({
+                    "sheet_name": {"type": "string", "description": "Sheet (default: active sheet)"},
+                    **_SHEET_PROPERTIES,
+                }),
+            },
+            {
+                "name": "catia_drawing_move_view",
+                "description": (
+                    "Move a drawing view to (x, y) mm on the sheet (DrawingView.x / .y, "
+                    "field-proven on R428 SP6) and read the position back. Use "
+                    "catia_drawing_list_views for names and current positions."
+                ),
+                "annotations": hints("Move drawing view", idempotent=True),
+                "inputSchema": schema({
+                    "view_name": {"type": "string", "description": "View to move"},
+                    **sheet,
+                    "x": {"type": "number", "description": "New X in mm (sheet coordinates)"},
+                    "y": {"type": "number", "description": "New Y in mm (sheet coordinates)"},
+                }, ["view_name", "x", "y"]),
+            },
+            {
+                "name": "catia_drawing_move_dimension",
+                "description": (
+                    "Move a dimension's value (and its dimension line) to (x, y) mm in "
+                    "the view's coordinates: DrawingDimension.MoveValue(x, y, 0, 0), "
+                    "field-proven on R428 SP6. Use it to pull generated dimensions off "
+                    "the model edges. The new position cannot be read back."
+                ),
+                "annotations": hints("Move drawing dimension", idempotent=True),
+                "inputSchema": schema({
+                    **dimension_target,
+                    "x": {"type": "number", "description": "Target X in mm (view coordinates)"},
+                    "y": {"type": "number", "description": "Target Y in mm (view coordinates)"},
+                }, ["x", "y"]),
+            },
+            {
+                "name": "catia_drawing_delete_dimension",
+                "description": (
+                    "Delete a dimension from a drawing view (Selection.Add + "
+                    "Selection.Delete, field-proven on R428 SP6); the view's dimension "
+                    "count is checked afterwards."
+                ),
+                "annotations": hints("Delete drawing dimension", destructive=True),
+                "inputSchema": schema(dimension_target),
+            },
+            {
+                "name": "catia_drawing_set_dimension_text",
+                "description": (
+                    "Set text around a dimension's value: prefix/suffix "
+                    "(GetValue().SetPSText(1, prefix, suffix)) and before/after/"
+                    "upper/lower texts (SetBaultText(1, before, after, upper, "
+                    "lower)). Field-proven on R428 SP6: prefix 'M' and after "
+                    "'x1.0 - 6H THRU' on a 6 mm diameter gave 'M6x1.0 - 6H THRU'. "
+                    "A part you leave out KEEPS its current text (it is read first "
+                    "and written back); pass an empty string to clear a part. If the "
+                    "current texts cannot be read on this release, a partial group is "
+                    "refused with UNSUPPORTED_CAPABILITY rather than blanked. The "
+                    "result returns the texts before and after."
+                ),
+                "annotations": hints("Set dimension texts", idempotent=True),
+                "inputSchema": schema({
+                    **dimension_target,
+                    "prefix": {"type": "string", "description": "Prefix replacing the symbol (e.g. 'M'); '' clears"},
+                    "suffix": {"type": "string", "description": "Suffix after the value; '' clears"},
+                    "before": {"type": "string", "description": "Text before the value; '' clears"},
+                    "after": {"type": "string", "description": "Text after the value (e.g. 'x1.0 - 6H THRU'); '' clears"},
+                    "upper": {"type": "string", "description": "Text above the value; '' clears"},
+                    "lower": {"type": "string", "description": "Text below the value; '' clears"},
+                }),
+            },
+            {
+                "name": "catia_drawing_set_table_cell",
+                "description": (
+                    "Write text into drawing table cells (DrawingTable.SetCellString, "
+                    "field-proven on R428 SP6), e.g. title block or revision table "
+                    "fields, keeping each cell's formatting. Give row/column/text for one "
+                    "cell or 'cells' for several. Cells are addressed by row/column; the "
+                    "table is not moved. " + preservation
+                ),
+                "annotations": hints("Write drawing table cells", idempotent=True),
+                "inputSchema": schema({
+                    **table_target,
+                    "row": {"type": "integer", "minimum": 1, "description": "1-based row"},
+                    "column": {"type": "integer", "minimum": 1, "description": "1-based column"},
+                    "text": {"type": "string", "description": "Cell text"},
+                    "cells": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "row": {"type": "integer", "minimum": 1},
+                                "column": {"type": "integer", "minimum": 1},
+                                "text": {"type": "string"},
+                            },
+                            "required": ["row", "column", "text"],
+                            "additionalProperties": False,
+                        },
+                        "description": "Several cells at once",
+                    },
+                    "format_mapping": mapping,
+                    "preserve_format": preserve,
+                }),
+            },
+            {
+                "name": "catia_drawing_edit_text",
+                "description": (
+                    "Edit a drawing text: content, position (.x/.y), font, frame, anchor, "
+                    "rotation, wrapping width, leader, name and per-range formatting. "
+                    "Positions are view units (from the view's axis origin, divided by its "
+                    "scale) unless coords='sheet' (paper mm, converted). " + preservation
+                    + " With 'runs' together with 'text', the runs define the formatting of the "
+                    "new content instead of the old formatting being carried over."
+                ),
+                "annotations": hints("Edit drawing text", idempotent=True),
+                "inputSchema": schema({
+                    **text_target,
+                    "text": {"type": "string", "description": "New content"},
+                    "x": {"type": "number", "description": "New X in mm (frame per 'coords')"},
+                    "y": {"type": "number", "description": "New Y in mm (frame per 'coords')"},
+                    "coords": _COORDS_PROPERTY,
+                    "font_size": {"type": "number", "exclusiveMinimum": 0, "description": "Font size in mm, whole text"},
+                    "font_name": character_properties["font_name"],
+                    "format": {**format_object, "description": "Character properties for the WHOLE text. " + format_object["description"]},
+                    "runs": runs,
+                    "format_mapping": mapping,
+                    "preserve_format": preserve,
+                    **controls,
+                }),
+            },
+            {
+                "name": "catia_drawing_format_text",
+                "description": (
+                    "Format characters of a drawing text or of a table cell: bold, italic, "
+                    "underline, strikethrough, overline, superscript, subscript, frame (e.g. a "
+                    "diamond around one note number), colour, font name and size. Address the "
+                    "characters in ONE way: whole_text=true, 'substring' (the exact characters, "
+                    "e.g. '5'; safest), or start + length where start is 1-BASED (the first "
+                    "character is 1; 0 is refused). Uses DrawingText.SetParameterOnSubString / "
+                    "SetFontName / SetFontSize and reads every value back; returns the text's "
+                    "formatting runs after the change. The CatTextProperty values are read from "
+                    "the installation's type library; when that is not possible the call is "
+                    "refused with UNSUPPORTED_CAPABILITY (pass numeric ids in raw_properties). "
+                    "A property that does not read back fails with WRONG_GEOMETRY_EFFECT."
+                ),
+                "annotations": hints("Format drawing text", idempotent=True),
+                "inputSchema": schema({
+                    "view_name": {
+                        "type": "string",
+                        "description": "View holding the text or table (default: the sheet's Background view)",
+                    },
+                    **sheet,
+                    "text_index": {"type": "integer", "description": "1-based text index in the view"},
+                    "text_name": {"type": "string", "description": "Text name (instead of the index)"},
+                    "table_index": {"type": "integer", "description": "Table of the cell: 1-based index (default 1)"},
+                    "table_name": {"type": "string", "description": "Table of the cell, by name"},
+                    "row": {"type": "integer", "minimum": 1, "description": "Cell row (format a table cell)"},
+                    "column": {"type": "integer", "minimum": 1, "description": "Cell column (format a table cell)"},
+                    "whole_text": {"type": "boolean", "description": "Format the whole text"},
+                    "substring": {"type": "string", "minLength": 1, "description": "Format these exact characters of the text"},
+                    "occurrence": {
+                        "type": "integer", "minimum": 1,
+                        "description": "Which occurrence of 'substring' (1-based) when it occurs more than once",
+                    },
+                    "start": {"type": "integer", "minimum": 1, "description": "First character to format, 1-BASED"},
+                    "length": {"type": "integer", "minimum": 1, "description": "Number of characters to format"},
+                    **character_properties,
+                    "raw_properties": {
+                        "type": "object",
+                        "additionalProperties": {"type": "integer"},
+                        "description": (
+                            "Other CatTextProperty values by member name of the installation or "
+                            "numeric id, e.g. {\"catKerning\": 1} or {\"12\": 1}"
+                        ),
+                    },
+                }),
+            },
+            {
+                "name": "catia_drawing_link_attribute",
+                "description": (
+                    "3DEXPERIENCE: link a table cell (row/column) or a text to a PLM "
+                    "attribute of the 3D Part shown in the drawing, so it updates with "
+                    "the part (e.g. V_PartNumber = the EIN, V_Name = the title). Uses "
+                    "the 3D Part's root reference (PLMProductService RootOccurrence."
+                    "ReferenceRootOccurrenceOf) and InsertAttributeLink, field-proven "
+                    "on R428 SP6. The attribute is read first: an empty one (an EIN "
+                    "not assigned yet) is refused with ATTRIBUTE_EMPTY instead of "
+                    "CATIA's generic failure. The link rewrites the content: " + preservation
+                ),
+                "annotations": hints("Link drawing text to a PLM attribute"),
+                "inputSchema": schema({
+                    "attribute": {
+                        "type": "string",
+                        "description": "PLM attribute, e.g. 'V_PartNumber' (EIN) or 'V_Name'",
+                    },
+                    "part_name": {
+                        "type": "string",
+                        "description": "Title of the open 3D Part (default: the only open 3D content)",
+                    },
+                    **table_target,
+                    "row": {"type": "integer", "description": "Cell row (link a table cell)"},
+                    "column": {"type": "integer", "description": "Cell column (link a table cell)"},
+                    "text_index": {"type": "integer", "description": "Link this text instead of a cell"},
+                    "text_name": {"type": "string", "description": "Link this text instead of a cell"},
+                    "plm_type": {
+                        "type": "string",
+                        "description": "Type of the attribute owner (default 'VPMReference')",
+                    },
+                    "preserve_format": preserve,
+                }, ["attribute"]),
+            },
+            {
+                "name": "catia_drawing_set_view",
+                "description": (
+                    "Change properties of an existing drawing view and read them back: scale "
+                    "(DrawingView.Scale, e.g. 0.5 for 1:2), lock (LockStatus: a locked view is "
+                    "not regenerated or edited), angle in degrees (Angle), name, and frame "
+                    "visibility (FrameVisualization). By default the view is regenerated "
+                    "afterwards when scale or angle changed. Scale and Angle are field-proven "
+                    "on R428 SP6 at creation; LockStatus and FrameVisualization are V5 members, "
+                    "unverified on 3DEXPERIENCE: a missing member is refused with "
+                    "UNSUPPORTED_CAPABILITY before anything changes, a value that does not read "
+                    "back fails with WRONG_GEOMETRY_EFFECT. Move a view with catia_drawing_move_view."
+                ),
+                "annotations": hints("Set drawing view properties", idempotent=True),
+                "inputSchema": schema({
+                    "view_name": {"type": "string", "description": "View to change (catia_drawing_list_views)"},
+                    **sheet,
+                    "scale": {"type": "number", "exclusiveMinimum": 0, "description": "View scale: 1 = 1:1, 0.5 = 1:2, 2 = 2:1"},
+                    "lock": {"type": "boolean", "description": "true locks the view, false unlocks it"},
+                    "angle": {"type": "number", "description": "In-plane rotation in degrees"},
+                    "name": {"type": "string", "minLength": 1, "description": "New view name"},
+                    "frame_visible": {"type": "boolean", "description": "Show or hide the view frame"},
+                    "update": {
+                        "type": "boolean",
+                        "description": "Regenerate the view after a scale or angle change (default true)",
+                    },
+                }, ["view_name"]),
+            },
+            {
+                "name": "catia_drawing_update",
+                "description": (
+                    "Regenerate drawing views from the 3D model: one view (view_name), one sheet "
+                    "(scope='sheet') or the whole drawing (default). Run it after the part "
+                    "changed, or after catia_drawing_set_view. Tries the documented update call "
+                    "of the scope (GenerativeBehavior.Update / DrawingView.Update, "
+                    "DrawingSheet.Update, drawing Update; with force=true the ForceUpdate "
+                    "variants first) and reports which call ran; when none exists the result is "
+                    "UNSUPPORTED_CAPABILITY. Locked views are not regenerated by CATIA."
+                ),
+                "annotations": hints("Update drawing views", idempotent=True),
+                "inputSchema": schema({
+                    "scope": {
+                        "type": "string", "enum": ["drawing", "sheet", "view"],
+                        "description": "What to regenerate (default: 'view' when view_name is given, 'sheet' when only sheet is given, else 'drawing')",
+                    },
+                    "view_name": {"type": "string", "description": "View to regenerate (scope 'view')"},
+                    **sheet,
+                    "force": {"type": "boolean", "description": "Use ForceUpdate where the release has it (default false)"},
+                }),
+            },
+            {
+                "name": "catia_drawing_add_isometric_view",
+                "description": (
+                    "Add a generative ISOMETRIC view of an open Part to a drawing sheet. "
+                    "'view_from' is the corner of the part the viewer looks from (Z up on the "
+                    "sheet); default '+x+y+z'. V5: GenerativeBehavior.DefineIsometricView with "
+                    "the two in-plane vectors of the projection plane. 3DEXPERIENCE: the "
+                    "DrawingDefineGenView factory's DefineIsometricView, bound by parameter name "
+                    "from the installation's type information; UNVERIFIED on R428: when the "
+                    "function is missing or its signature is not the expected one the call is "
+                    "refused with UNSUPPORTED_CAPABILITY and the discovered signature, before "
+                    "anything is created."
+                ),
+                "annotations": hints("Add isometric drawing view"),
+                "inputSchema": schema({
+                    "part_name": {
+                        "type": "string",
+                        "description": "Open Part to represent (default: the only open Part / 3D content)",
+                    },
+                    "view_from": {
+                        "type": "string",
+                        "enum": ["+x+y+z", "-x+y+z", "-x-y+z", "+x-y+z", "+x+y-z", "-x+y-z", "-x-y-z", "+x-y-z"],
+                        "description": "Corner the part is seen from (default '+x+y+z')",
+                    },
+                    "x": {"type": "number", "description": "View X on the sheet in mm (default 450)"},
+                    "y": {"type": "number", "description": "View Y on the sheet in mm (default 300)"},
+                    "scale": {"type": "number", "exclusiveMinimum": 0, "description": "View scale (default: the sheet's)"},
+                    "name": {"type": "string", "minLength": 1, "description": "View name (default 'Isometric View')"},
+                    **sheet,
+                }),
+            },
+            {
+                "name": "catia_drawing_add_sheet",
+                "description": (
+                    "Add a sheet to the active drawing (DrawingSheets.Add; detail=true uses "
+                    "AddDetail for a detail sheet), optionally set its paper size, orientation, "
+                    "projection and scale, and activate it. The sheet count and the sheet's "
+                    "properties are read back. V5 automation calls, unverified on 3DEXPERIENCE "
+                    "R428; a missing call is UNSUPPORTED_CAPABILITY."
+                ),
+                "annotations": hints("Add drawing sheet"),
+                "inputSchema": schema({
+                    "name": {"type": "string", "minLength": 1, "description": "Sheet name (default: CATIA's next 'Sheet.N')"},
+                    "detail": {"type": "boolean", "description": "Create a detail sheet (default false)"},
+                    "activate": {"type": "boolean", "description": "Make the new sheet the active one (default true)"},
+                    **_SHEET_PROPERTIES,
+                }),
+            },
+            {
+                "name": "catia_drawing_activate_sheet",
+                "description": (
+                    "Make a sheet of the active drawing the active sheet (DrawingSheet.Activate) "
+                    "and read the active sheet back. Most drafting tools also take 'sheet' to "
+                    "work on a sheet without activating it."
+                ),
+                "annotations": hints("Activate drawing sheet", idempotent=True),
+                "inputSchema": schema({
+                    "sheet": {"type": "string", "description": "Sheet name (catia_drawing_list_views)"},
+                }, ["sheet"]),
+            },
+            {
+                "name": "catia_drawing_rename_sheet",
+                "description": (
+                    "Rename a sheet of the active drawing (DrawingSheet.Name) and read the name "
+                    "back. A name already used by another sheet is refused."
+                ),
+                "annotations": hints("Rename drawing sheet", idempotent=True),
+                "inputSchema": schema({
+                    "sheet": {"type": "string", "description": "Current sheet name (default: the active sheet)"},
+                    "new_name": {"type": "string", "minLength": 1, "description": "New sheet name"},
+                }, ["new_name"]),
+            },
+            {
+                "name": "catia_drawing_delete_sheet",
+                "description": (
+                    "DESTRUCTIVE: delete a sheet of the active drawing with everything on it "
+                    "(DrawingSheets.Remove). The last sheet cannot be deleted. A sheet that "
+                    "holds user views, or texts, tables or dimensions in any view, is refused "
+                    "with SHEET_NOT_EMPTY unless allow_non_empty=true. The sheet count is read "
+                    "back. Unverified on 3DEXPERIENCE R428."
+                ),
+                "annotations": hints("Delete drawing sheet", destructive=True),
+                "inputSchema": schema({
+                    "sheet": {"type": "string", "description": "Name of the sheet to delete"},
+                    "allow_non_empty": {
+                        "type": "boolean",
+                        "description": "Delete the sheet even when it holds views or annotations (default false)",
+                    },
+                }, ["sheet"]),
+            },
+            {
+                "name": "catia_drawing_export_pdf",
+                "description": (
+                    "Export the active drawing to a PDF file through the documented automation "
+                    "route, DrawingDocument.ExportData(path, 'pdf') (CATIA V5; vector PDF at "
+                    "the sheet size, the active sheet unless CATIA's multi-sheet PDF option is "
+                    "on). The file is checked on disk (size, PDF header, text layer, page size). "
+                    "3DEXPERIENCE R428 SP6 exposes no ExportData for drawings (field report): "
+                    "there the call returns UNSUPPORTED_CAPABILITY with the routes probed, "
+                    "unless allow_print_fallback=true, which prints each sheet through the "
+                    "active printer like catia_drawing_print (may be image-only and "
+                    "letter-sized; reported). probe_only=true reports which routes this "
+                    "installation has without writing anything. The drawing is not modified."
+                ),
+                "annotations": hints("Export drawing to PDF", idempotent=True),
+                "inputSchema": schema({
+                    "file_path": {"type": "string", "description": "Absolute path of the .pdf file to write"},
+                    "overwrite": {"type": "boolean", "description": "Replace an existing file (default false)"},
+                    "probe_only": {"type": "boolean", "description": "Only report the available export routes (default false)"},
+                    "allow_print_fallback": {
+                        "type": "boolean",
+                        "description": "When ExportData is unavailable, print through the active printer instead (default false)",
+                    },
+                    "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait for the file (default 60)"},
+                }),
+            },
+        ]
+
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         match tool_name:
             case "catia_new_drawing":
                 return self._new_drawing(arguments)
@@ -755,6 +1375,24 @@ class DraftingTools:
                 return self._apply_template(arguments)
             case "catia_drawing_print":
                 return self._print(arguments)
+            case "catia_drawing_format_text":
+                return self._format_text(arguments)
+            case "catia_drawing_set_view":
+                return self._set_view(arguments)
+            case "catia_drawing_update":
+                return self._update(arguments)
+            case "catia_drawing_add_isometric_view":
+                return self._add_isometric_view(arguments)
+            case "catia_drawing_add_sheet":
+                return self._add_sheet(arguments)
+            case "catia_drawing_activate_sheet":
+                return self._activate_sheet(arguments)
+            case "catia_drawing_rename_sheet":
+                return self._rename_sheet(arguments)
+            case "catia_drawing_delete_sheet":
+                return self._delete_sheet(arguments)
+            case "catia_drawing_export_pdf":
+                return self._export_pdf(arguments)
             case _:
                 raise ValueError(f"Unknown drafting tool: {tool_name}")
 
@@ -966,7 +1604,7 @@ class DraftingTools:
                 continue
         if len(drawings) == 1:
             return drawings[0]
-        raise RuntimeError(
+        raise ObjectNotFound(
             "No active Drawing document. Run catia_new_drawing first."
         )
 
@@ -1019,7 +1657,7 @@ class DraftingTools:
                 except Exception:
                     pass
 
-        sheet = self._active_sheet(drawing)
+        sheet = self._find_sheet(drawing, args.get("sheet"))
         view = sheet.Views.Add(args.get("name") or "Front View")
 
         gb = view.GenerativeBehavior
@@ -1070,7 +1708,7 @@ class DraftingTools:
     # live: catDimRadius = 5): Distance=0, DistanceOffset=1, Length=2,
     # LengthCurvilinear=3, Angle=4, Radius=5, RadiusTangent=6,
     # RadiusCylinder=7, RadiusEdge=8, Diameter=9, ...
-    _DIM_TYPES = {
+    _DIM_TYPES: ClassVar[dict[str, int]] = {
         "distance": 0,
         "length": 2,
         "angle": 4,
@@ -1093,9 +1731,12 @@ class DraftingTools:
     def _view_role(index: int) -> str:
         return {1: "main", 2: "background"}.get(index, "user")
 
-    def _find_view(self, view_name: str | None) -> Any:
+    def _find_view(self, view_name: str | None, sheet_name: str | None = None) -> Any:
+        """A view of the named sheet (default: the active sheet) by name or
+        by the 'main' / 'background' aliases; without a name, the sheet's
+        most recent user view."""
         drawing = self._find_active_drawing()
-        views = self._active_sheet(drawing).Views
+        views = self._find_sheet(drawing, sheet_name).Views
         if view_name:
             for i in range(1, views.Count + 1):
                 v = views.Item(i)
@@ -1111,8 +1752,8 @@ class DraftingTools:
             )
         if views.Count < 3:
             raise ObjectNotFound(
-                "The active sheet has no user view yet (only Main/Background). "
-                "Add one with catia_drawing_add_view."
+                f"{'Sheet ' + repr(sheet_name) if sheet_name else 'The active sheet'} has no "
+                "user view yet (only Main/Background). Add one with catia_drawing_add_view."
             )
         # Items 1 and 2 are the sheet's Main and Background views; the last
         # item is the most recently added user view.
@@ -1120,7 +1761,7 @@ class DraftingTools:
 
     def _list_view_geometry(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        view = self._find_view(args.get("view_name"))
+        view = self._find_view(args.get("view_name"), args.get("sheet"))
         geoms = view.GeometricElements
         elements = []
         for i in range(1, geoms.Count + 1):
@@ -1150,7 +1791,7 @@ class DraftingTools:
                 f"Unknown dimension type '{dim_type}'. Use one of: "
                 + ", ".join(self._DIM_TYPES)
             )
-        view = self._find_view(args.get("view_name"))
+        view = self._find_view(args.get("view_name"), args.get("sheet"))
         geoms = view.GeometricElements
 
         idx1 = args["element_index_1"]
@@ -1586,7 +2227,7 @@ class DraftingTools:
 
     def _list_dimensions(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        view = self._find_view(args.get("view_name"))
+        view = self._find_view(args.get("view_name"), args.get("sheet"))
         # 3d_driven dimensions only follow the part after the generative
         # view is regenerated (field-proven: part.Update alone leaves the
         # old value). Refresh before reading.
@@ -1600,20 +2241,21 @@ class DraftingTools:
             indent=2,
         )
 
-    def _find_view_any(self, view_name: str | None) -> Any:
+    def _find_view_any(self, view_name: str | None, sheet_name: str | None = None) -> Any:
         """Resolve a view for annotations: by name (Main/Background views
         included, also by the aliases 'main' / 'background'), else the last
         user view, else the Background View so title blocks can be filled on
-        an otherwise empty sheet."""
+        an otherwise empty sheet. `sheet_name` picks a sheet other than the
+        active one."""
         if view_name:
-            return self._find_view(view_name)
-        views = self._active_sheet(self._find_active_drawing()).Views
+            return self._find_view(view_name, sheet_name)
+        views = self._find_sheet(self._find_active_drawing(), sheet_name).Views
         if views.Count >= 3:
             return views.Item(views.Count)
         return views.Item(2) if views.Count >= 2 else views.Item(1)
 
-    def _parent_generative_view(self, parent_name: str | None) -> Any:
-        parent = self._find_view(parent_name)
+    def _parent_generative_view(self, parent_name: str | None, sheet_name: str | None = None) -> Any:
+        parent = self._find_view(parent_name, sheet_name)
         try:
             generative = bool(parent.IsGenerative())
         except Exception:
@@ -1682,8 +2324,8 @@ class DraftingTools:
             raise ValueError(f"Unknown direction '{direction}'. Use right, left, top, bottom or rear.")
         gap = float(args.get("gap", 100.0))
         drawing = self._find_active_drawing()
-        sheet = self._active_sheet(drawing)
-        parent = self._parent_generative_view(args.get("parent_view"))
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        parent = self._parent_generative_view(args.get("parent_view"), args.get("sheet"))
 
         # Placement follows the sheet's projection method: third angle puts
         # the right view to the right of the front view, first angle (the
@@ -1758,8 +2400,8 @@ class DraftingTools:
         if side not in (0, 1):
             raise ValueError("side must be 0 (clockwise) or 1 (counterclockwise)")
         drawing = self._find_active_drawing()
-        sheet = self._active_sheet(drawing)
-        parent = self._parent_generative_view(args.get("parent_view"))
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        parent = self._parent_generative_view(args.get("parent_view"), args.get("sheet"))
         px, py, pscale = self._parent_placement(parent)
 
         if self._uses_factory(parent):
@@ -1869,8 +2511,8 @@ class DraftingTools:
             raise ValueError("radius must be positive")
         factor = float(args.get("scale", 2.0))
         drawing = self._find_active_drawing()
-        sheet = self._active_sheet(drawing)
-        parent = self._parent_generative_view(args.get("parent_view"))
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        parent = self._parent_generative_view(args.get("parent_view"), args.get("sheet"))
         px, py, pscale = self._parent_placement(parent)
 
         if self._uses_factory(parent):
@@ -2023,7 +2665,7 @@ class DraftingTools:
         editor, source = self._find_source_3dx(args.get("part_name"))
         source_title = self.plm.title_of(source)
         drawing = self._find_active_drawing()
-        sheet = self._active_sheet(drawing)
+        sheet = self._find_sheet(drawing, args.get("sheet"))
         views = sheet.Views
         name = args.get("name") or "Front View"
         x, y = args.get("x", 300), args.get("y", 150)
@@ -2099,6 +2741,15 @@ class DraftingTools:
                     row["generative"] = bool(view.IsGenerative())
                 except Exception:
                     pass
+                angle = _axis_number(view, "Angle")
+                if angle is not None:
+                    row["angle_deg"] = round(math.degrees(angle), 4)
+                try:
+                    locked = view.LockStatus
+                    if not callable(locked):
+                        row["locked"] = bool(locked)
+                except Exception:
+                    pass
                 views.append(row)
             name = str(safe_get(sheet, "Name", "<sheet>"))
             sheets.append({"name": name, "active": name == active_name, "views": views})
@@ -2116,49 +2767,410 @@ class DraftingTools:
         shown = ", ".join(f"{v:.3f}" for v in (vx, vy) if v is not None)
         return vx, vy, f"view coordinates ({shown}) from sheet ({given}) mm", notes
 
-    def _add_text(self, args: dict[str, Any]) -> str:
-        self.conn.ensure_connected()
-        mode = _coords_mode(args)
-        x = self._number(args, "x", required=True)
-        y = self._number(args, "y", required=True)
-        view = self._find_view_any(args.get("view_name"))
-        vx, vy, where, notes = self._view_position(view, mode, x, y)
-        text = view.Texts.Add(str(args["text"]), vx, vy)
-        self.conn.refresh_display()
-        message = f"Text '{text.Name}' added to view '{view.Name}' at ({vx:g}, {vy:g}) mm ({where})."
-        return " ".join([message, *notes])
+    # ── structured results and text helpers ──
 
-    def _add_table(self, args: dict[str, Any]) -> str:
+    @staticmethod
+    def _result(
+        tool: str, message: str, data: dict[str, Any], *, warnings: list[str] | None = None,
+        modified: bool | None = True, ok: bool = True, code: str = "OK",
+    ) -> dict[str, Any]:
+        return operation_result(
+            tool=tool, ok=ok, code=code, message=message, data=data, modified=modified,
+            warnings=list(dict.fromkeys(warnings or [])),
+        )
+
+    def _sheet_label(self, args: dict[str, Any]) -> str | None:
+        if args.get("sheet"):
+            return str(args["sheet"])
+        try:
+            return str(self._active_sheet(self._find_active_drawing()).Name)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _annotation_position(view: Any, obj: Any) -> dict[str, Any]:
+        """View and sheet coordinates of a text or table, read back."""
+        def number(value: Any) -> float | None:
+            try:
+                return round(float(value), 4)
+            except (TypeError, ValueError):
+                return None
+
+        vx, vy = number(safe_get(obj, "x")), number(safe_get(obj, "y"))
+        out: dict[str, Any] = {"view_x": vx, "view_y": vy, "sheet_x": None, "sheet_y": None}
+        x0, y0 = _axis_number(view, "xAxisData"), _axis_number(view, "yAxisData")
+        scale = _axis_number(view, "Scale")
+        if None not in (vx, vy, x0, y0, scale):
+            out.update(sheet_x=round(x0 + vx * scale, 4), sheet_y=round(y0 + vy * scale, 4))
+        return out
+
+    @staticmethod
+    def _format_of(text_obj: Any, reader: Any = None) -> dict[str, Any] | None:
+        """Formatting runs of a text read back for a result; None when the
+        object cannot be read at all."""
+        try:
+            return drawing_text.snapshot_format(text_obj, reader=reader).to_dict()
+        except Exception:
+            return None
+
+    def _remove_object(self, obj: Any) -> bool:
+        try:
+            self._delete_objects(self._find_active_drawing(), [obj])
+            return True
+        except Exception:
+            return False
+
+    _TEXT_CONTROL_MEMBERS: ClassVar[dict[str, str]] = {
+        "frame": "FrameType", "anchor": "AnchorPosition", "angle": "Angle",
+        "wrapping_width": "WrappingWidth", "leader": "Leaders", "name": "Name",
+    }
+
+    def _text_controls(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Validated annotation controls of add_text / edit_text, before any
+        CATIA call."""
+        controls: dict[str, Any] = {}
+        if args.get("frame") is not None:
+            controls["frame"] = drawing_text.frame_to_code(args["frame"])
+        if args.get("anchor") is not None:
+            key = str(args["anchor"]).strip().lower().replace("-", "_").replace(" ", "_")
+            if key not in drawing_text.ANCHOR_MEMBERS:
+                raise InvalidArgument(
+                    f"Unknown anchor '{args['anchor']}'. Use one of: "
+                    f"{', '.join(drawing_text.ANCHOR_MEMBERS)}."
+                )
+            controls["anchor"] = key
+        angle = self._number(args, "angle")
+        if angle is not None:
+            controls["angle"] = angle
+        wrap = self._number(args, "wrapping_width")
+        if wrap is not None:
+            if wrap < 0:
+                raise InvalidArgument("'wrapping_width' must be 0 (no wrapping) or positive, in mm.")
+            controls["wrapping_width"] = wrap
+        leader = args.get("leader")
+        if leader is not None:
+            if not isinstance(leader, dict):
+                raise InvalidArgument("'leader' must be an object {x, y}: the point the leader points at.")
+            controls["leader"] = (
+                self._number(leader, "x", required=True), self._number(leader, "y", required=True),
+            )
+        if args.get("name") is not None:
+            name = str(args["name"]).strip()
+            if not name:
+                raise InvalidArgument("'name' must not be empty.")
+            controls["name"] = name
+        return controls
+
+    def _check_text_controls(self, text: Any, controls: dict[str, Any]) -> None:
+        missing = [
+            member for key, member in self._TEXT_CONTROL_MEMBERS.items()
+            if key in controls and not name_exists(text, member)
+        ]
+        if missing:
+            raise UnsupportedCapability(
+                f"This text exposes no {', '.join(missing)} on this release, so "
+                f"{', '.join(k for k, m in self._TEXT_CONTROL_MEMBERS.items() if m in missing)} "
+                "cannot be set through automation. Nothing was changed for it."
+            )
+
+    def _apply_text_controls(
+        self, view: Any, text: Any, controls: dict[str, Any], mode: str
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Frame, anchor, angle, wrapping width, leader and name of a text,
+        each read back. FrameType is field-proven on R428 SP6; AnchorPosition,
+        Angle, WrappingWidth and Leaders.Add are V5 DrawingText members,
+        UNVERIFIED on 3DEXPERIENCE: a value that does not read back fails with
+        WRONG_GEOMETRY_EFFECT."""
+        applied: dict[str, Any] = {}
+        warnings: list[str] = []
+
+        def wrong(what: str, wanted: Any, actual: Any) -> CATIAToolError:
+            return CATIAToolError(
+                f"Text '{safe_get(text, 'Name', '?')}': {what} reads {actual!r} after setting "
+                f"{wanted!r}.",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+
+        if "frame" in controls:
+            code = controls["frame"]
+            text.FrameType = code
+            actual = int(text.FrameType)
+            if actual != code:
+                raise wrong("FrameType", code, actual)
+            applied["frame"] = text_frame_name(actual)
+            applied["frame_code"] = actual
+            if code not in TEXT_FRAMES.values():
+                warnings.append(f"FrameType {code} is not a field-proven frame: check with catia_screenshot.")
+        if "anchor" in controls:
+            code, source = drawing_text.anchor_code(text, controls["anchor"])
+            text.AnchorPosition = code
+            actual = int(text.AnchorPosition)
+            if actual != code:
+                raise wrong("AnchorPosition", code, actual)
+            applied["anchor"] = controls["anchor"]
+            applied["anchor_code"] = actual
+            applied["anchor_code_source"] = source
+            if source != drawing_text.SOURCE_TYPELIB:
+                warnings.append(
+                    f"anchor '{controls['anchor']}' was written as CatTextAnchorPosition {code} from "
+                    "the V5 reference (the type library could not be read): unverified on this "
+                    "release, check with catia_screenshot."
+                )
+        if "angle" in controls:
+            radians = math.radians(controls["angle"])
+            text.Angle = radians
+            actual = float(text.Angle)
+            if abs(actual - radians) > 1e-6:
+                raise wrong("Angle (radians)", round(radians, 6), round(actual, 6))
+            applied["angle_deg"] = round(math.degrees(actual), 4)
+            warnings.append(
+                "DrawingText.Angle was written in radians, like DrawingView.Angle (unverified "
+                "unit on 3DEXPERIENCE): check the text orientation with catia_screenshot."
+            )
+        if "wrapping_width" in controls:
+            width = controls["wrapping_width"]
+            text.WrappingWidth = width
+            actual = float(text.WrappingWidth)
+            if abs(actual - width) > 1e-6:
+                raise wrong("WrappingWidth", width, actual)
+            applied["wrapping_width_mm"] = actual
+        if "leader" in controls:
+            lx, ly, _, notes = self._view_position(view, mode, *controls["leader"])
+            warnings.extend(notes)
+            leaders = text.Leaders
+            before = int(leaders.Count)
+            leaders.Add(lx, ly)
+            after = int(leaders.Count)
+            if after != before + 1:
+                raise CATIAToolError(
+                    f"Leaders.Add left the text with {after} leader(s) (was {before}).",
+                    code="FEATURE_NO_EFFECT" if after == before else "COM_ERROR", modified=None,
+                )
+            applied["leader"] = {"view_x": lx, "view_y": ly, "leaders": after}
+            warnings.append(
+                "The leader was added with DrawingText.Leaders.Add(x, y) in view coordinates "
+                "(unverified on 3DEXPERIENCE): check it with catia_screenshot."
+            )
+        if "name" in controls:
+            text.Name = controls["name"]
+            actual_name = str(safe_get(text, "Name", ""))
+            applied["name"] = actual_name
+            if actual_name != controls["name"]:
+                warnings.append(f"The text is named '{actual_name}', not '{controls['name']}'.")
+        return applied, warnings
+
+    @staticmethod
+    def _whole_text_format(args: dict[str, Any]) -> dict[str, Any]:
+        """Whole-text character properties asked for by a tool call: the
+        'format' object plus the font_name / font_size shorthands."""
+        raw = args.get("format")
+        if raw is not None and not isinstance(raw, dict):
+            raise InvalidArgument("'format' must be an object of text properties.")
+        properties = {k: v for k, v in (raw or {}).items() if v is not None}
+        for key in ("font_name", "font_size"):
+            if args.get(key) is not None:
+                properties[key] = args[key]
+        if "font_size" in properties:
+            try:
+                positive = float(properties["font_size"]) > 0
+            except (TypeError, ValueError):
+                raise InvalidArgument(
+                    f"'font_size' must be a number, got {properties['font_size']!r}."
+                ) from None
+            if not positive:
+                raise InvalidArgument("'font_size' must be positive.")
+        return properties
+
+    @staticmethod
+    def _validated_runs(runs: Any, text_length: int | None) -> list[dict[str, Any]]:
+        """Shape (and, when the text length is known, range) check of explicit
+        runs before anything is written."""
+        if runs is None:
+            return []
+        if not isinstance(runs, list) or not runs:
+            raise InvalidArgument("'runs' must be a non-empty list of {start, length, properties}.")
+        for run in runs:
+            if not isinstance(run, dict) or not isinstance(run.get("properties"), dict) or not run["properties"]:
+                raise InvalidArgument(f"Each run needs 'properties' and a range: {run!r}.")
+            if text_length is not None:
+                drawing_text.validate_range(
+                    text_length, run.get("start"), run.get("length"), bool(run.get("whole_text"))
+                )
+        return runs
+
+    @staticmethod
+    def _require_applied(report: dict[str, Any], what: str) -> list[str]:
+        """Fail when a character property did not take; warnings for those
+        that could not be read back.
+
+        A font name / size whose SETTER succeeded but which reads back
+        differently is a warning, not a failure: SetFontSize(0, 0, size) is
+        field-proven on R428 SP6 while GetFontName / GetFontSize are not, so
+        the getter is the less trusted side there."""
+        problems = [f"{r['property']}: {r['error']}" for r in report["failed"]]
+        warnings: list[str] = []
+        for row in report["applied"]:
+            if row["verified"] is not False:
+                continue
+            detail = (
+                f"{row['property']} reads {row.get('read_back')!r} at character "
+                f"{row.get('read_back_at')} after setting {row['value']!r}"
+            )
+            if row["property"] in drawing_text.FONT_KEYS:
+                warnings.append(
+                    f"{what}: {detail} (the font getters are unverified on 3DEXPERIENCE: check "
+                    "with catia_screenshot)."
+                )
+            else:
+                problems.append(detail)
+        if problems:
+            raise CATIAToolError(
+                f"Formatting of {what} did not take: {'; '.join(problems)}.",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+        unverified = [r["property"] for r in report["applied"] if r["verified"] is None]
+        if unverified:
+            warnings.append(f"{what}: {', '.join(unverified)} could not be read back.")
+        return warnings
+
+    def _apply_runs(self, text_obj: Any, runs: list[dict[str, Any]], what: str, reader: Any = None) -> tuple[
+        list[dict[str, Any]], list[str]
+    ]:
+        reports, warnings = [], []
+        for run in runs:
+            report = drawing_text.apply_format(
+                text_obj, run.get("start"), run.get("length"), run.get("properties"),
+                whole_text=bool(run.get("whole_text")), reader=reader,
+            )
+            warnings.extend(self._require_applied(report, what))
+            reports.append(report)
+        return reports, warnings
+
+    @staticmethod
+    def _enum_warning(source: str | None) -> list[str]:
+        if source == drawing_text.SOURCE_SCAN:
+            return [(
+                "CatTextProperty could not be read from the type library: formatting was copied "
+                "by numeric property id (nameless), so runs list 'param_N' keys."
+            )]
+        return []
+
+    def _add_text(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        content = args.get("text")
+        if not isinstance(content, str) or content == "":
+            raise InvalidArgument("'text' is required (a non-empty string).")
+        mode = _coords_mode(args)
+        x = self._number(args, "x", required=True)
+        y = self._number(args, "y", required=True)
+        controls = self._text_controls(args)
+        whole = self._whole_text_format(args)
+        runs = self._validated_runs(args.get("runs"), len(content))
+        view = self._find_view_any(args.get("view_name"), args.get("sheet"))
+        vx, vy, where, notes = self._view_position(view, mode, x, y)
+        text = view.Texts.Add(content, vx, vy)
+        warnings = list(notes)
+        applied: dict[str, Any] = {}
+        try:
+            self._check_text_controls(text, controls)
+            applied, more = self._apply_text_controls(view, text, controls, mode)
+            warnings.extend(more)
+            # Content first, then whole-text properties (0, 0), then 1-based runs.
+            if whole:
+                report = drawing_text.apply_format(text, properties=whole, whole_text=True)
+                warnings.extend(self._require_applied(report, "the new text"))
+            _, more = self._apply_runs(text, runs, "the new text")
+            warnings.extend(more)
+        except Exception as error:
+            removed = self._remove_object(text)
+            fate = "The new text was removed again." if removed else "The new text is still on the sheet: delete it in CATIA."
+            if isinstance(error, CATIAToolError):
+                raise amend_error(error, fate, not removed) from None
+            raise CATIAToolError(
+                f"Styling the new text failed: {error}. {fate}", modified=not removed
+            ) from error
+        self.conn.refresh_display()
+        name = str(safe_get(text, "Name", "<text>"))
+        fmt = self._format_of(text) if (whole or runs) else None
+        return self._result(
+            "catia_drawing_add_text",
+            f"Text '{name}' added to view '{view.Name}' at ({vx:g}, {vy:g}) mm ({where}).",
+            {
+                "view": str(view.Name),
+                "sheet": self._sheet_label(args),
+                "name": name,
+                "text": str(safe_get(text, "Text", content)),
+                "position": self._annotation_position(view, text),
+                "requested": {"x": x, "y": y, "coords": mode},
+                "controls": applied,
+                "format": fmt,
+            },
+            warnings=[*warnings, *self._enum_warning((fmt or {}).get("enum_source"))],
+        )
+
+    def _add_table(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         mode = _coords_mode(args)
         x = self._number(args, "x", required=True)
         y = self._number(args, "y", required=True)
-        view = self._find_view_any(args.get("view_name"))
-        rows, cols = int(args["rows"]), int(args["columns"])
+        try:
+            rows, cols = int(args["rows"]), int(args["columns"])
+        except (KeyError, TypeError, ValueError):
+            raise InvalidArgument("'rows' and 'columns' are required integers.") from None
         if rows < 1 or cols < 1:
-            raise ValueError("rows and columns must be at least 1")
+            raise InvalidArgument("rows and columns must be at least 1")
+        row_height = self._number(args, "row_height")
+        column_width = self._number(args, "column_width")
+        widths = [float(w) for w in (args.get("column_widths") or [])]
+        if len(widths) > cols:
+            raise InvalidArgument(f"'column_widths' has {len(widths)} entries for {cols} column(s).")
+        cells = [list(row) for row in (args.get("cells") or [])]
+        if len(cells) > rows or any(len(row) > cols for row in cells):
+            raise InvalidArgument(f"'cells' does not fit a {rows}x{cols} table.")
+        view = self._find_view_any(args.get("view_name"), args.get("sheet"))
         vx, vy, where, coord_notes = self._view_position(view, mode, x, y)
         table = view.Tables.Add(
             vx, vy, rows, cols,
-            float(args.get("row_height", 8.0)), float(args.get("column_width", 40.0)),
+            8.0 if row_height is None else row_height, 40.0 if column_width is None else column_width,
         )
-        widths = args.get("column_widths") or []
-        for c, w in enumerate(widths[:cols], start=1):
-            table.SetColumnSize(c, float(w))
-        filled = 0
-        cells = args.get("cells") or []
-        for r, row in enumerate(cells[:rows], start=1):
-            for c, value in enumerate(list(row)[:cols], start=1):
-                if value is None or value == "":
-                    continue
-                table.SetCellString(r, c, str(value))
-                filled += 1
+        warnings = list(coord_notes)
+        written: list[dict[str, Any]] = []
+        with after_mutation():
+            for c, w in enumerate(widths, start=1):
+                table.SetColumnSize(c, w)
+            for r, row in enumerate(cells, start=1):
+                for c, value in enumerate(row, start=1):
+                    if value is None or value == "":
+                        continue
+                    table.SetCellString(r, c, str(value))
+                    try:
+                        actual = str(table.GetCellString(r, c))
+                    except Exception:
+                        actual = None
+                    written.append({"row": r, "column": c, "text": str(value), "read_back": actual})
         self.conn.refresh_display()
-        return " ".join([
-            (f"Table '{table.Name}' ({rows}x{cols}) added to view '{view.Name}' "
-            f"at ({vx:g}, {vy:g}) mm ({where}), {filled} cell(s) filled."),
-            *coord_notes,
-        ])
+        mismatched = [w for w in written if w["read_back"] is not None and w["read_back"] != w["text"]]
+        if mismatched:
+            warnings.append(
+                f"{len(mismatched)} cell(s) read back differently from what was written; see data.cells."
+            )
+        name = str(safe_get(table, "Name", "<table>"))
+        return self._result(
+            "catia_drawing_add_table",
+            f"Table '{name}' ({rows}x{cols}) added to view '{view.Name}' "
+            f"at ({vx:g}, {vy:g}) mm ({where}), {len(written)} cell(s) filled.",
+            {
+                "view": str(view.Name),
+                "sheet": self._sheet_label(args),
+                "table": name,
+                "rows": rows,
+                "columns": cols,
+                "position": self._annotation_position(view, table),
+                "requested": {"x": x, "y": y, "coords": mode},
+                "cells": written,
+            },
+            warnings=warnings,
+        )
 
     # ── Layout, title block and template tools ──
     #
@@ -2174,208 +3186,7 @@ class DraftingTools:
     # Everything else here is marked unverified where it is used.
 
     def _layout_tool_definitions(self) -> list[dict[str, Any]]:
-        dimension_target = {
-            "view_name": {
-                "type": "string",
-                "description": "View holding the dimension (default: last view of the active sheet)",
-            },
-            "dimension_index": {
-                "type": "integer",
-                "description": "1-based index from catia_drawing_list_dimensions",
-            },
-            "dimension_name": {"type": "string", "description": "Dimension name (instead of the index)"},
-        }
-        table_target = {
-            "view_name": {
-                "type": "string",
-                "description": "View holding the table (default: the sheet's Background view)",
-            },
-            "table_index": {"type": "integer", "description": "1-based table index in the view (default 1)"},
-            "table_name": {"type": "string", "description": "Table name (instead of the index)"},
-        }
-        text_target = {
-            "view_name": {
-                "type": "string",
-                "description": "View holding the text (default: the sheet's Background view)",
-            },
-            "text_index": {"type": "integer", "description": "1-based text index in the view"},
-            "text_name": {"type": "string", "description": "Text name (instead of the index)"},
-        }
         return [
-            {
-                "name": "catia_drawing_set_sheet",
-                "description": (
-                    "Set up a drawing sheet: paper size, orientation, projection "
-                    "method and scale, then read the values back. Field-proven on "
-                    "R428 SP6: PaperSize A0-A3, Orientation landscape, "
-                    "ProjectionMethod third angle. The frame and title block are "
-                    "NOT resized: set the sheet before catia_drawing_apply_template."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "sheet_name": {"type": "string", "description": "Sheet (default: active sheet)"},
-                        **_SHEET_PROPERTIES,
-                    },
-                },
-            },
-            {
-                "name": "catia_drawing_move_view",
-                "description": (
-                    "Move a drawing view to (x, y) mm on the sheet (DrawingView.x / .y, "
-                    "field-proven on R428 SP6). Use catia_drawing_list_views for names "
-                    "and current positions."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "view_name": {"type": "string", "description": "View to move"},
-                        "x": {"type": "number", "description": "New X in mm (sheet coordinates)"},
-                        "y": {"type": "number", "description": "New Y in mm (sheet coordinates)"},
-                    },
-                    "required": ["view_name", "x", "y"],
-                },
-            },
-            {
-                "name": "catia_drawing_move_dimension",
-                "description": (
-                    "Move a dimension's value (and its dimension line) to (x, y) mm in "
-                    "the view's coordinates: DrawingDimension.MoveValue(x, y, 0, 0), "
-                    "field-proven on R428 SP6. Use it to pull generated dimensions off "
-                    "the model edges."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        **dimension_target,
-                        "x": {"type": "number", "description": "Target X in mm (view coordinates)"},
-                        "y": {"type": "number", "description": "Target Y in mm (view coordinates)"},
-                    },
-                    "required": ["x", "y"],
-                },
-            },
-            {
-                "name": "catia_drawing_delete_dimension",
-                "description": (
-                    "Delete a dimension from a drawing view (Selection.Add + "
-                    "Selection.Delete, field-proven on R428 SP6)."
-                ),
-                "inputSchema": {"type": "object", "properties": dimension_target},
-            },
-            {
-                "name": "catia_drawing_set_dimension_text",
-                "description": (
-                    "Add text around a dimension's value: prefix/suffix "
-                    "(GetValue().SetPSText(1, prefix, suffix)) and before/after/"
-                    "upper/lower texts (SetBaultText(1, before, after, upper, "
-                    "lower)). Field-proven on R428 SP6: prefix 'M' and after "
-                    "'x1.0 - 6H THRU' on a 6 mm diameter gave 'M6x1.0 - 6H THRU'. "
-                    "Each call rewrites a whole group: parts of a group left out "
-                    "are set to empty."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        **dimension_target,
-                        "prefix": {"type": "string", "description": "Prefix replacing the symbol (e.g. 'M')"},
-                        "suffix": {"type": "string", "description": "Suffix after the value"},
-                        "before": {"type": "string", "description": "Text before the value"},
-                        "after": {"type": "string", "description": "Text after the value (e.g. 'x1.0 - 6H THRU')"},
-                        "upper": {"type": "string", "description": "Text above the value"},
-                        "lower": {"type": "string", "description": "Text below the value"},
-                    },
-                },
-            },
-            {
-                "name": "catia_drawing_set_table_cell",
-                "description": (
-                    "Write text into drawing table cells (DrawingTable.SetCellString, "
-                    "field-proven on R428 SP6), e.g. title block or revision table "
-                    "fields. Give row/column/text for one cell or 'cells' for several. "
-                    "Cells are addressed by row/column; the table is not moved."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        **table_target,
-                        "row": {"type": "integer", "description": "1-based row"},
-                        "column": {"type": "integer", "description": "1-based column"},
-                        "text": {"type": "string", "description": "Cell text"},
-                        "cells": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "row": {"type": "integer"},
-                                    "column": {"type": "integer"},
-                                    "text": {"type": "string"},
-                                },
-                                "required": ["row", "column", "text"],
-                            },
-                            "description": "Several cells at once",
-                        },
-                    },
-                },
-            },
-            {
-                "name": "catia_drawing_edit_text",
-                "description": (
-                    "Edit a drawing text: content (.Text), position (.x/.y) and font "
-                    "size (SetFontSize(0, 0, size)), all field-proven on R428 SP6. "
-                    "Positions are view units (from the view's axis origin, divided "
-                    "by its scale) unless coords='sheet' (paper mm, converted)."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        **text_target,
-                        "text": {"type": "string", "description": "New content"},
-                        "x": {"type": "number", "description": "New X in mm (frame per 'coords')"},
-                        "y": {"type": "number", "description": "New Y in mm (frame per 'coords')"},
-                        "coords": _COORDS_PROPERTY,
-                        "font_size": {"type": "number", "description": "Font size in mm"},
-                    },
-                },
-            },
-            {
-                "name": "catia_drawing_link_attribute",
-                "description": (
-                    "3DEXPERIENCE: link a table cell (row/column) or a text to a PLM "
-                    "attribute of the 3D Part shown in the drawing, so it updates with "
-                    "the part (e.g. V_PartNumber = the EIN, V_Name = the title). Uses "
-                    "the 3D Part's root reference (PLMProductService RootOccurrence."
-                    "ReferenceRootOccurrenceOf) and InsertAttributeLink, field-proven "
-                    "on R428 SP6. The attribute is read first: an empty one (an EIN "
-                    "not assigned yet) is refused with ATTRIBUTE_EMPTY instead of "
-                    "CATIA's generic failure."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "attribute": {
-                            "type": "string",
-                            "description": "PLM attribute, e.g. 'V_PartNumber' (EIN) or 'V_Name'",
-                        },
-                        "part_name": {
-                            "type": "string",
-                            "description": (
-                                "Title of the open 3D Part (default: the only open 3D "
-                                "content)"
-                            ),
-                        },
-                        **table_target,
-                        "row": {"type": "integer", "description": "Cell row (link a table cell)"},
-                        "column": {"type": "integer", "description": "Cell column (link a table cell)"},
-                        "text_index": {"type": "integer", "description": "Link this text instead of a cell"},
-                        "text_name": {"type": "string", "description": "Link this text instead of a cell"},
-                        "plm_type": {
-                            "type": "string",
-                            "description": "Type of the attribute owner (default 'VPMReference')",
-                        },
-                    },
-                    "required": ["attribute"],
-                },
-            },
             {
                 "name": "catia_drawing_apply_template",
                 "description": (
@@ -2620,7 +3431,7 @@ class DraftingTools:
         return collection.Item(i)
 
     def _find_dimension(self, args: dict[str, Any]) -> tuple[Any, Any]:
-        view = self._find_view(args.get("view_name"))
+        view = self._find_view(args.get("view_name"), args.get("sheet"))
         if args.get("dimension_index") is None and not args.get("dimension_name"):
             raise InvalidArgument(
                 "Pass dimension_index or dimension_name (see catia_drawing_list_dimensions)."
@@ -2632,7 +3443,7 @@ class DraftingTools:
         return view, dim
 
     def _find_table(self, args: dict[str, Any]) -> tuple[Any, Any]:
-        view = self._find_view(args.get("view_name") or "background")
+        view = self._find_view(args.get("view_name") or "background", args.get("sheet"))
         table = self._find_member(
             view.Tables, args.get("table_index"), args.get("table_name"),
             "table", f"view '{view.Name}'", default_first=True,
@@ -2640,7 +3451,7 @@ class DraftingTools:
         return view, table
 
     def _find_text(self, args: dict[str, Any]) -> tuple[Any, Any]:
-        view = self._find_view(args.get("view_name") or "background")
+        view = self._find_view(args.get("view_name") or "background", args.get("sheet"))
         text = self._find_member(
             view.Texts, args.get("text_index"), args.get("text_name"), "text", f"view '{view.Name}'",
         )
@@ -2648,7 +3459,7 @@ class DraftingTools:
 
     # ── tools ──
 
-    def _set_sheet(self, args: dict[str, Any]) -> str:
+    def _set_sheet(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         settings = self._sheet_settings(args)
         if not settings:
@@ -2657,42 +3468,71 @@ class DraftingTools:
         sheet = self._find_sheet(drawing, args.get("sheet_name"))
         report = self._apply_sheet_settings(sheet, settings)
         self.conn.refresh_display()
-        return json.dumps({
-            "sheet": str(safe_get(sheet, "Name", "<sheet>")),
-            **report,
-            "notes": [
-                (
+        name = str(safe_get(sheet, "Name", "<sheet>"))
+        return self._result(
+            "catia_drawing_set_sheet",
+            f"Sheet '{name}': set {', '.join(report['applied'])}.",
+            {
+                "sheet": name,
+                "applied": report["applied"],
+                "read_back": report["read_back"],
+                "notes": [(
                     "The frame and title block are not resized with the paper; apply or "
                     "rework the template for the new size."
-                ),
-            ],
-        }, indent=2, ensure_ascii=False)
+                )],
+            },
+            warnings=report["warnings"],
+        )
 
-    def _move_view(self, args: dict[str, Any]) -> str:
+    def _move_view(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         x = self._number(args, "x", required=True)
         y = self._number(args, "y", required=True)
         if not args.get("view_name"):
             raise InvalidArgument("'view_name' is required (see catia_drawing_list_views).")
-        view = self._find_view(args["view_name"])
-        old = (safe_get(view, "x"), safe_get(view, "y"))
+        view = self._find_view(args["view_name"], args.get("sheet"))
+        old = (_axis_number(view, "x"), _axis_number(view, "y"))
         view.x = x
         with after_mutation():
             view.y = y
         self.conn.refresh_display()
-        now = (safe_get(view, "x"), safe_get(view, "y"))
-        return f"View '{view.Name}' moved from ({old[0]}, {old[1]}) to ({now[0]}, {now[1]}) mm."
+        now = (_axis_number(view, "x"), _axis_number(view, "y"))
+        if now != (x, y) and None not in now and (abs(now[0] - x) > 1e-6 or abs(now[1] - y) > 1e-6):
+            raise CATIAToolError(
+                f"View '{view.Name}' reads ({now[0]}, {now[1]}) mm after moving it to ({x:g}, {y:g}).",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+        return self._result(
+            "catia_drawing_move_view",
+            f"View '{view.Name}' moved from ({old[0]}, {old[1]}) to ({now[0]}, {now[1]}) mm.",
+            {
+                "view": str(view.Name),
+                "sheet": self._sheet_label(args),
+                "before": {"x_mm": old[0], "y_mm": old[1]},
+                "after": {"x_mm": now[0], "y_mm": now[1]},
+            },
+        )
 
-    def _move_dimension(self, args: dict[str, Any]) -> str:
+    def _move_dimension(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         x = self._number(args, "x", required=True)
         y = self._number(args, "y", required=True)
         view, dim = self._find_dimension(args)
         dim.MoveValue(x, y, 0, 0)
         self.conn.refresh_display()
-        return f"Dimension '{dim.Name}' of view '{view.Name}' moved to ({x:g}, {y:g}) mm (view coordinates)."
+        return self._result(
+            "catia_drawing_move_dimension",
+            f"Dimension '{dim.Name}' of view '{view.Name}' moved to ({x:g}, {y:g}) mm (view coordinates).",
+            {
+                "view": str(view.Name),
+                "sheet": self._sheet_label(args),
+                "dimension": str(dim.Name),
+                "requested": {"view_x": x, "view_y": y},
+            },
+            warnings=["DrawingDimension exposes no position getter: the move was not read back."],
+        )
 
-    def _delete_dimension(self, args: dict[str, Any]) -> str:
+    def _delete_dimension(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         view, dim = self._find_dimension(args)
         name = str(safe_get(dim, "Name", "<dimension>"))
@@ -2706,38 +3546,177 @@ class DraftingTools:
                 code="FEATURE_NO_EFFECT" if after == before else "COM_ERROR",
                 modified=None,
             )
-        return f"Dimension '{name}' deleted from view '{view.Name}' ({after} left)."
+        return self._result(
+            "catia_drawing_delete_dimension",
+            f"Dimension '{name}' deleted from view '{view.Name}' ({after} left).",
+            {
+                "view": str(view.Name),
+                "sheet": self._sheet_label(args),
+                "deleted": name,
+                "dimensions_before": before,
+                "dimensions_after": after,
+            },
+        )
 
-    def _set_dimension_text(self, args: dict[str, Any]) -> str:
+    def _dimension_texts(self, value: Any) -> dict[str, dict[str, str] | None]:
+        """Current texts of a dimension value, per group; None for a group
+        whose getter fails. GetBaultText through a VBScript out-parameter call
+        is field-proven on R428 SP6; GetPSText is the same call by analogy
+        (unverified)."""
+        out: dict[str, dict[str, str] | None] = {}
+        for group, method, keys in (
+            ("ps", "GetPSText", ("prefix", "suffix")),
+            ("bault", "GetBaultText", ("before", "after", "upper", "lower")),
+        ):
+            try:
+                values = call_out_values(self.conn.app, value, method, len(keys), 1)
+                out[group] = {k: "" if v is None else str(v) for k, v in zip(keys, values)}
+                if len(out[group]) != len(keys):
+                    out[group] = None
+            except Exception:
+                out[group] = None
+        return out
+
+    def _set_dimension_text(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
-        ps_keys = ("prefix", "suffix")
-        bault_keys = ("before", "after", "upper", "lower")
-        if not any(args.get(k) is not None for k in ps_keys + bault_keys):
+        groups = {"ps": ("prefix", "suffix"), "bault": ("before", "after", "upper", "lower")}
+        setters = {"ps": "SetPSText", "bault": "SetBaultText"}
+        given = {k: str(args[k]) for keys in groups.values() for k in keys if args.get(k) is not None}
+        if not given:
             raise InvalidArgument("Pass at least one of prefix, suffix, before, after, upper, lower.")
         view, dim = self._find_dimension(args)
         value = dim.GetValue()
-        done = []
-        if any(args.get(k) is not None for k in ps_keys):
-            value.SetPSText(1, str(args.get("prefix") or ""), str(args.get("suffix") or ""))
-            done.append("prefix/suffix")
-        if any(args.get(k) is not None for k in bault_keys):
-            with after_mutation():
-                value.SetBaultText(1, *(str(args.get(k) or "") for k in bault_keys))
-            done.append("before/after/upper/lower")
+        before = self._dimension_texts(value)
+        # Merge: a part left out keeps its current text. When a group is only
+        # partly given and its current texts cannot be read, refuse rather
+        # than blank the parts left out.
+        plan: dict[str, dict[str, str]] = {}
+        for group, keys in groups.items():
+            touched = [k for k in keys if k in given]
+            if not touched:
+                continue
+            omitted = [k for k in keys if k not in given]
+            current = before[group]
+            if omitted and current is None:
+                raise UnsupportedCapability(
+                    f"The current {' / '.join(keys)} texts of dimension '{dim.Name}' cannot be read "
+                    f"on this release, so setting only {', '.join(touched)} would blank "
+                    f"{', '.join(omitted)}. Nothing was written. Pass every part of the group "
+                    "(an empty string clears a part)."
+                )
+            plan[group] = {k: given.get(k, (current or {}).get(k, "")) for k in keys}
+        changed = {
+            group: texts for group, texts in plan.items() if before[group] is None or before[group] != texts
+        }
+        if not changed:
+            return self._result(
+                "catia_drawing_set_dimension_text",
+                f"Dimension '{dim.Name}' of view '{view.Name}' already carries these texts: nothing written.",
+                {
+                    "view": str(view.Name), "sheet": self._sheet_label(args), "dimension": str(dim.Name),
+                    "changed": False, "set": given, "before": before, "after": before,
+                },
+                modified=False,
+            )
+        for n, (group, texts) in enumerate(changed.items()):
+            call = getattr(value, setters[group])
+            if n:
+                with after_mutation():
+                    call(1, *(texts[k] for k in groups[group]))
+            else:
+                call(1, *(texts[k] for k in groups[group]))
         self.conn.refresh_display()
-        parts = {k: args[k] for k in ps_keys + bault_keys if args.get(k) is not None}
-        return (
-            f"Dimension '{dim.Name}' of view '{view.Name}': set {' and '.join(done)} texts "
-            f"{json.dumps(parts, ensure_ascii=False)}. Check the result with catia_screenshot."
+        after = self._dimension_texts(value)
+        warnings: list[str] = []
+        wrong = []
+        for group, texts in changed.items():
+            if after[group] is None:
+                warnings.append(
+                    f"{' / '.join(groups[group])} could not be read back: check with catia_screenshot."
+                )
+            elif after[group] != texts:
+                wrong.append(f"{setters[group]} wrote {texts} but the dimension reads {after[group]}")
+        if wrong:
+            raise CATIAToolError(
+                f"Dimension '{dim.Name}' of view '{view.Name}': " + "; ".join(wrong) + ".",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+        kept = {
+            k: v for group, texts in changed.items() for k, v in texts.items()
+            if k not in given and v != ""
+        }
+        return self._result(
+            "catia_drawing_set_dimension_text",
+            f"Dimension '{dim.Name}' of view '{view.Name}': set "
+            f"{json.dumps(given, ensure_ascii=False)}"
+            + (f", kept {json.dumps(kept, ensure_ascii=False)}" if kept else "") + ".",
+            {
+                "view": str(view.Name), "sheet": self._sheet_label(args), "dimension": str(dim.Name),
+                "changed": True, "set": given, "kept": kept, "written": changed,
+                "before": before, "after": after,
+            },
+            warnings=warnings,
         )
 
-    def _set_table_cell(self, args: dict[str, Any]) -> str:
+    _FORMAT_MAPPING_DEFAULT = "match"
+
+    @staticmethod
+    def _mapping(args: dict[str, Any]) -> str:
+        mapping = str(args.get("format_mapping") or DraftingTools._FORMAT_MAPPING_DEFAULT).strip().lower()
+        if mapping not in ("match", "prefix", "proportional"):
+            raise InvalidArgument(
+                f"Unknown format_mapping '{args.get('format_mapping')}'. Use match, prefix or proportional."
+            )
+        return mapping
+
+    @staticmethod
+    def _content_summary(report: dict[str, Any]) -> dict[str, Any]:
+        """What a content write did to the formatting, for a tool result."""
+        return {
+            "changed": report["changed"],
+            "text_before": report["text_before"],
+            "text_after": report["text_after"],
+            "mapping": report["mapping"],
+            "format_preserved": report["format_preserved"],
+            "wiped_by_catia": report["wiped"],
+            "replayed": report["replayed"],
+            "not_replayed": report["not_replayed"],
+            "whole_text_restored": report["whole_text_restored"],
+            "whole_text_not_restored": report["whole_text_not_restored"],
+            "format_before": report["format_before"],
+            "format_after": report["format_after"],
+            "enum_source": report["enum_source"],
+            "unreadable": report.get("unreadable") or {},
+            "inherited": report.get("inherited") or [],
+            "truncated": bool(report.get("truncated")),
+        }
+
+    @staticmethod
+    def _lost(report: dict[str, Any]) -> list[str]:
+        """Formatting a preserving content write did not put back. A
+        truncated scan counts: what was not scanned was not restored."""
+        lost = [
+            f"{r['property']}={r['value']!r} on characters {r['start']}..{r['start'] + r['length'] - 1} ({r['reason']})"
+            for r in report["not_replayed"]
+        ]
+        lost += [f"{attr} ({info})" for attr, info in report["whole_text_not_restored"].items()]
+        if report.get("truncated") and report.get("format_preserved") is not None:
+            after = report.get("format_after") or {}
+            lost.append(
+                f"formatting beyond character {after.get('scanned')} of {after.get('length')} "
+                "was not scanned or restored"
+            )
+        return lost
+
+    def _set_table_cell(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         cells = list(args.get("cells") or [])
-        if args.get("row") is not None or args.get("column") is not None:
+        if args.get("row") is not None or args.get("column") is not None or args.get("text") is not None:
             cells.insert(0, {"row": args.get("row"), "column": args.get("column"), "text": args.get("text")})
         if not cells:
             raise InvalidArgument("Pass row, column and text, or 'cells'.")
+        mapping = self._mapping(args)
+        preserve = args.get("preserve_format", True) is not False
         parsed = []
         for cell in cells:
             try:
@@ -2754,61 +3733,316 @@ class DraftingTools:
                 raise InvalidArgument(
                     f"Cell ({r}, {c}) is outside table '{table.Name}' ({rows}x{cols})."
                 )
-        written = []
-        for n, (r, c, text) in enumerate(parsed):
-            if n:
-                with after_mutation():
-                    table.SetCellString(r, c, text)
-            else:
-                table.SetCellString(r, c, text)
+        written: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        lost: list[str] = []
+        modified = False
+        for r, c, text in parsed:
+            try:
+                report = drawing_text.set_cell_preserving(table, r, c, text, mapping, preserve=preserve)
+            except CATIAToolError as error:
+                if modified:
+                    error.modified = None
+                raise
+            modified = modified or report["changed"]
             try:
                 actual = str(table.GetCellString(r, c))
             except Exception:
                 actual = None
-            written.append({"row": r, "column": c, "text": text, "read_back": actual})
-        self.conn.refresh_display()
-        return json.dumps(
-            {"view": str(view.Name), "table": str(safe_get(table, "Name", "<table>")), "cells": written},
-            indent=2, ensure_ascii=False,
+            written.append({
+                "row": r, "column": c, "text": text, "read_back": actual,
+                "changed": report["changed"],
+                "format_preserved": report["format_preserved"],
+                "wiped_by_catia": report["wiped"],
+                "replayed": report["replayed"],
+                "not_replayed": report["not_replayed"],
+                "unreadable": report.get("unreadable") or {},
+                "inherited": report.get("inherited") or [],
+                "format_after": report["format_after"],
+            })
+            warnings.extend(f"Cell ({r}, {c}): {w}" for w in report["warnings"])
+            warnings.extend(self._enum_warning(report["enum_source"]))
+            lost.extend(f"cell ({r}, {c}): {item}" for item in self._lost(report))
+            if actual is not None and actual != text:
+                lost.append(f"cell ({r}, {c}) reads {actual!r} after writing {text!r}")
+        if modified:
+            self.conn.refresh_display()
+        data = {
+            "view": str(view.Name), "sheet": self._sheet_label(args),
+            "table": str(safe_get(table, "Name", "<table>")), "cells": written,
+        }
+        if lost:
+            return self._result(
+                "catia_drawing_set_table_cell",
+                "The cell text was written but not everything survived: " + "; ".join(lost) + ".",
+                data, warnings=warnings, ok=False, code="WRONG_GEOMETRY_EFFECT", modified=True,
+            )
+        count = sum(1 for w in written if w["changed"])
+        if not preserve:
+            formatting = " (formatting not preserved)."
+        elif all(w["format_preserved"] is True for w in written):
+            formatting = ", formatting kept."
+        else:
+            # Never claim more than every cell's own report says.
+            formatting = (
+                "; the formatting of some cells could not be fully preserved or verified: "
+                "see cells[].format_preserved and the warnings."
+            )
+        return self._result(
+            "catia_drawing_set_table_cell",
+            f"{count} cell(s) of table '{data['table']}' in view '{view.Name}' written" + formatting,
+            data, warnings=warnings, modified=modified,
         )
 
-    def _edit_text(self, args: dict[str, Any]) -> str:
+    def _edit_text(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         mode = _coords_mode(args)
         x, y = self._number(args, "x"), self._number(args, "y")
-        size = self._number(args, "font_size")
-        if size is not None and size <= 0:
-            raise InvalidArgument("'font_size' must be positive.")
-        if args.get("text") is None and x is None and y is None and size is None:
-            raise InvalidArgument("Pass at least one of text, x, y, font_size.")
+        new_text = args.get("text")
+        if new_text is not None and not isinstance(new_text, str):
+            raise InvalidArgument("'text' must be a string.")
+        controls = self._text_controls(args)
+        whole = self._whole_text_format(args)
+        runs = self._validated_runs(args.get("runs"), None if new_text is None else len(new_text))
+        mapping = self._mapping(args)
+        preserve = args.get("preserve_format", True) is not False
+        if new_text is None and x is None and y is None and not controls and not whole and not runs:
+            raise InvalidArgument(
+                "Pass at least one of text, x, y, font_size, font_name, format, runs, frame, "
+                "anchor, angle, wrapping_width, leader, name."
+            )
         view, text = self._find_text(args)
+        self._check_text_controls(text, controls)
         coord_notes: list[str] = []
         where = ""
         if x is not None or y is not None:
             x, y, where, coord_notes = self._view_position(view, mode, x, y)
-        steps = []
-        if args.get("text") is not None:
-            steps.append(("content", lambda: setattr(text, "Text", str(args["text"]))))
+        if new_text is None and runs:
+            for run in runs:  # ranges against the text as it is now
+                drawing_text.validate_range(
+                    len(drawing_text.content_of(text)), run.get("start"), run.get("length"),
+                    bool(run.get("whole_text")),
+                )
+        warnings = list(coord_notes)
+        done: list[str] = []
+        content: dict[str, Any] | None = None
+        lost: list[str] = []
+
+        def content_step() -> None:
+            nonlocal content
+            report = drawing_text.set_text_preserving(
+                text, new_text, "explicit" if runs else mapping,
+                runs=runs or None, preserve=preserve,
+            )
+            content = self._content_summary(report)
+            warnings.extend(report["warnings"])
+            warnings.extend(self._enum_warning(report["enum_source"]))
+            lost.extend(self._lost(report))
+            if report["changed"]:
+                done.append("content")
+
+        def controls_step() -> None:
+            applied, more = self._apply_text_controls(view, text, controls, mode)
+            warnings.extend(more)
+            done.extend(applied and ["controls"] or [])
+            controls_applied.update(applied)
+
+        def whole_step() -> None:
+            report = drawing_text.apply_format(text, properties=whole, whole_text=True)
+            warnings.extend(self._require_applied(report, "the text"))
+            done.append("format")
+
+        def runs_step() -> None:
+            _, more = self._apply_runs(text, runs, "the text")
+            warnings.extend(more)
+            done.append("runs")
+
+        controls_applied: dict[str, Any] = {}
+        steps: list[Any] = []
+        if new_text is not None:
+            steps.append(content_step)
         if x is not None:
-            steps.append(("x", lambda: setattr(text, "x", x)))
+            steps.append(lambda: (setattr(text, "x", x), done.append("x")))
         if y is not None:
-            steps.append(("y", lambda: setattr(text, "y", y)))
-        if size is not None:
-            steps.append(("font size", lambda: text.SetFontSize(0, 0, size)))
-        for n, (_, step) in enumerate(steps):
-            if n:
+            steps.append(lambda: (setattr(text, "y", y), done.append("y")))
+        if controls:
+            steps.append(controls_step)
+        if whole:
+            steps.append(whole_step)
+        if runs and new_text is None:
+            steps.append(runs_step)
+        for step in steps:
+            if done:
                 with after_mutation():
                     step()
             else:
                 step()
-        self.conn.refresh_display()
-        return " ".join([
-            f"Text '{safe_get(text, 'Name', '<text>')}' of view '{view.Name}' updated "
-            f"({', '.join(label for label, _ in steps)}): now '{safe_get(text, 'Text', '?')}' at "
-            f"({safe_get(text, 'x', '?')}, {safe_get(text, 'y', '?')}) mm"
+        if done:
+            self.conn.refresh_display()
+        name = str(safe_get(text, "Name", "<text>"))
+        data = {
+            "view": str(view.Name),
+            "sheet": self._sheet_label(args),
+            "name": name,
+            "text": safe_get(text, "Text"),
+            "position": self._annotation_position(view, text),
+            "changed": done,
+            "content": content,
+            "controls": controls_applied,
+            # Re-read only when something after the content write touched it.
+            "format": (
+                content["format_after"]
+                if content is not None and not (controls or whole or (runs and new_text is None))
+                else self._format_of(text)
+            ),
+        }
+        if lost:
+            return self._result(
+                "catia_drawing_edit_text",
+                f"Text '{name}' was changed but formatting was lost: " + "; ".join(lost) + ".",
+                data, warnings=warnings, ok=False, code="WRONG_GEOMETRY_EFFECT", modified=True,
+            )
+        if not done:
+            return self._result(
+                "catia_drawing_edit_text",
+                f"Text '{name}' of view '{view.Name}' already had this content: nothing written.",
+                data, warnings=warnings, modified=False,
+            )
+        return self._result(
+            "catia_drawing_edit_text",
+            f"Text '{name}' of view '{view.Name}' updated ({', '.join(done)}): now "
+            f"'{data['text']}' at ({safe_get(text, 'x', '?')}, {safe_get(text, 'y', '?')}) mm"
             + (f" ({where})." if where else " (view coordinates)."),
-            *coord_notes,
-        ])
+            data, warnings=warnings,
+        )
+
+    def _format_target(self, args: dict[str, Any]) -> tuple[Any, Any, str, Any]:
+        """(view, DrawingText, description, content reader) of a text or a
+        table cell addressed by a tool call."""
+        to_cell = any(args.get(k) is not None for k in ("row", "column", "table_index", "table_name"))
+        to_text = args.get("text_index") is not None or bool(args.get("text_name"))
+        if to_cell == to_text:
+            raise InvalidArgument(
+                "Address either a text (text_index / text_name) or a table cell (row and column, "
+                "with table_index / table_name)."
+            )
+        if to_text:
+            view, text = self._find_text(args)
+            return view, text, f"text '{safe_get(text, 'Name', '<text>')}'", None
+        try:
+            row, col = int(args["row"]), int(args["column"])
+        except (KeyError, TypeError, ValueError):
+            raise InvalidArgument("A table cell needs integer 'row' and 'column'.") from None
+        view, table = self._find_table(args)
+        rows, cols = safe_get(table, "NumberOfRows"), safe_get(table, "NumberOfColumns")
+        if row < 1 or col < 1 or (isinstance(rows, int) and row > rows) or (isinstance(cols, int) and col > cols):
+            raise InvalidArgument(f"Cell ({row}, {col}) is outside table '{table.Name}' ({rows}x{cols}).")
+        if not name_exists(table, "GetCellObject"):
+            raise UnsupportedCapability(
+                "This table exposes no GetCellObject, so its cells cannot be formatted through "
+                "automation on this release."
+            )
+        cell = table.GetCellObject(row, col)
+
+        def read() -> str:
+            value = table.GetCellString(row, col)
+            return "" if value is None else str(value)
+
+        return view, cell, f"cell ({row}, {col}) of table '{safe_get(table, 'Name', '<table>')}'", read
+
+    def _format_text(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        properties = {
+            key: args[key] for key in drawing_text.FORMAT_KEYS if args.get(key) is not None
+        }
+        raw = args.get("raw_properties")
+        if raw is not None:
+            if not isinstance(raw, dict):
+                raise InvalidArgument("'raw_properties' must be an object {CatTextProperty member or id: integer}.")
+            properties.update(raw)
+        if not properties:
+            raise InvalidArgument(
+                f"Pass at least one property: {', '.join(drawing_text.FORMAT_KEYS)} (or raw_properties)."
+            )
+        whole = args.get("whole_text") is True
+        ranged = args.get("start") is not None or args.get("length") is not None
+        by_text = args.get("substring") is not None
+        if sum((whole, ranged, by_text)) != 1:
+            raise InvalidArgument(
+                "Say which characters to format in exactly one way: whole_text=true, start and "
+                "length (1-based), or substring."
+            )
+        if args.get("occurrence") is not None and not by_text:
+            raise InvalidArgument("'occurrence' goes with 'substring'.")
+        view, target, what, reader = self._format_target(args)
+        content = drawing_text.content_of(target, reader)
+        start, length = args.get("start"), args.get("length")
+        if by_text:
+            start, length = drawing_text.find_substring(content, str(args["substring"]), args.get("occurrence"))
+        before = self._format_of(target, reader)
+        report = drawing_text.apply_format(
+            target, None if whole else start, None if whole else length, properties,
+            whole_text=whole, reader=reader,
+        )
+        self.conn.refresh_display()
+        after = self._format_of(target, reader)
+        data = {
+            "view": str(view.Name),
+            "sheet": self._sheet_label(args),
+            "target": what,
+            "text": content,
+            "range": report["range"],
+            "applied": report["applied"],
+            "failed": report["failed"],
+            "format_before": before,
+            "format": after,
+            "runs": (after or {}).get("runs"),
+            "enum_source": report["enum_source"],
+        }
+        mismatched = [r for r in report["applied"] if r["verified"] is False]
+        problems = [f"{r['property']}: {r['error']}" for r in report["failed"]] + [
+            f"{r['property']} reads {r.get('read_back')!r} at character {r.get('read_back_at')}"
+            for r in mismatched if r["property"] not in drawing_text.FONT_KEYS
+        ]
+        span = "the whole text" if whole else (
+            f"characters {start}..{start + length - 1} ({report['range']['text']!r})"
+        )
+        if problems:
+            any_written = bool(report["applied"])
+            return self._result(
+                "catia_drawing_format_text",
+                f"Formatting {span} of {what} did not take: {'; '.join(problems)}.",
+                data, ok=False, modified=True if any_written else None,
+                code="WRONG_GEOMETRY_EFFECT" if any_written else "COM_ERROR",
+            )
+        warnings = [
+            f"{r['property']} could not be read back." for r in report["applied"] if r["verified"] is None
+        ]
+        # SetFontSize(0, 0, size) is field-proven on R428 SP6, the font getters
+        # are not: a font read-back mismatch is reported, not failed.
+        warnings += [
+            f"{r['property']} reads {r.get('read_back')!r} at character {r.get('read_back_at')} after "
+            f"setting {r['value']!r} (the font getters are unverified on 3DEXPERIENCE: check with "
+            "catia_screenshot)."
+            for r in mismatched if r["property"] in drawing_text.FONT_KEYS
+        ]
+        if "color" in properties and not isinstance(properties["color"], int):
+            warnings.append(
+                "Colours are written as the signed RGBA long of the V5 reference (R<<24 | G<<16 | "
+                "B<<8 | A), unverified on 3DEXPERIENCE: check with catia_screenshot."
+            )
+        if "frame" in properties:
+            warnings.append(
+                "A character-range frame is written as catBorder with the CatTextFrameType code "
+                "that is field-proven for whole-text FrameType; unverified for ranges: check with "
+                "catia_screenshot."
+            )
+        return self._result(
+            "catia_drawing_format_text",
+            f"Formatted {span} of {what} in view '{view.Name}': "
+            + ", ".join(f"{r['property']}={r['value']!r}" for r in report["applied"]) + ".",
+            data, warnings=warnings,
+        )
 
     def _part_reference_3dx(self, part_name: str | None) -> tuple[Any, str]:
         """The 3D Part's VPMReference: editor.GetService("PLMProductService")
@@ -2830,7 +4064,7 @@ class DraftingTools:
         reference = get_member(root, "ReferenceRootOccurrenceOf")
         return reference, self.plm.title_of(root)
 
-    def _link_attribute(self, args: dict[str, Any]) -> str:
+    def _link_attribute(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         if not self.conn.is_3dx:
             raise UnsupportedCapability(
@@ -2841,10 +4075,12 @@ class DraftingTools:
         if not attribute:
             raise InvalidArgument("'attribute' is required (e.g. 'V_PartNumber').")
         plm_type = str(args.get("plm_type") or "VPMReference")
+        preserve = args.get("preserve_format", True) is not False
         to_cell = args.get("row") is not None or args.get("column") is not None
         to_text = args.get("text_index") is not None or bool(args.get("text_name"))
         if to_cell == to_text:
             raise InvalidArgument("Pass either row and column (table cell) or text_index / text_name (text).")
+        reader = None
         if to_cell:
             try:
                 row, col = int(args["row"]), int(args["column"])
@@ -2853,6 +4089,10 @@ class DraftingTools:
             view, table = self._find_table(args)
             target = table.GetCellObject(row, col)
             where = f"cell ({row}, {col}) of table '{safe_get(table, 'Name', '<table>')}'"
+
+            def reader() -> str:
+                value = table.GetCellString(row, col)
+                return "" if value is None else str(value)
         else:
             view, target = self._find_text(args)
             table = row = col = None
@@ -2881,9 +4121,30 @@ class DraftingTools:
                 f"{attribute} is empty on '{part_title}': {hint}. Nothing was linked.",
                 code="ATTRIBUTE_EMPTY",
             )
-        try:
+        linked: list[bool] = []
+
+        def link() -> None:
+            # InsertAttributeLink(0, 0, ...): field-proven as written on R428
+            # SP6 (index 0 / length 0 = the whole content, not a position).
             target.InsertAttributeLink(0, 0, reference, plm_type, attribute)
+            linked.append(True)
+
+        try:
+            # The link rewrites the content, which wipes character formatting
+            # like a Text assignment: snapshot, link, replay.
+            report = drawing_text.set_text_preserving(
+                target, None, "match", writer=link, reader=reader, preserve=preserve,
+            )
+        except CATIAToolError as error:
+            if linked:
+                error.modified = True
+            raise
         except Exception as e:
+            if linked:
+                raise CATIAToolError(
+                    f"{where} was linked to {attribute}, but reading its formatting back failed: {e}.",
+                    modified=True,
+                ) from e
             if read_error is not None:
                 state = (
                     f"'{attribute}' could not be read on '{part_title}' either ({read_error}): "
@@ -2905,9 +4166,31 @@ class DraftingTools:
         else:
             shown = safe_get(target, "Text")
         value = f"value '{raw}'" if read_error is None else "value unreadable before linking"
-        return (
+        data = {
+            "view": str(view.Name),
+            "sheet": self._sheet_label(args),
+            "target": where,
+            "attribute": attribute,
+            "plm_type": plm_type,
+            "part": part_title,
+            "attribute_value": None if read_error is not None else raw,
+            "shown": shown,
+            "content": self._content_summary(report),
+        }
+        warnings = [*report["warnings"], *self._enum_warning(report["enum_source"])]
+        lost = self._lost(report)
+        if lost:
+            return self._result(
+                "catia_drawing_link_attribute",
+                f"Linked {where} to {attribute} of '{part_title}', but formatting was lost: "
+                + "; ".join(lost) + ".",
+                data, warnings=warnings, ok=False, code="WRONG_GEOMETRY_EFFECT", modified=True,
+            )
+        return self._result(
+            "catia_drawing_link_attribute",
             f"Linked {where} in view '{view.Name}' to {attribute} of '{part_title}' "
-            f"({value}); it now shows {shown!r}."
+            f"({value}); it now shows {shown!r}.",
+            data, warnings=warnings,
         )
 
     # ── template ──
@@ -3601,3 +4884,702 @@ class DraftingTools:
             "files": files,
             "warnings": [*dict.fromkeys(warnings), self._PDF_WARNING],
         }, indent=2, ensure_ascii=False)
+
+    # ── views: properties, update, isometric ──
+
+    _VIEW_MEMBERS: ClassVar[dict[str, str]] = {
+        "scale": "Scale", "lock": "LockStatus", "angle": "Angle", "name": "Name",
+        "frame_visible": "FrameVisualization",
+    }
+
+    @staticmethod
+    def _view_state(view: Any) -> dict[str, Any]:
+        angle = _axis_number(view, "Angle")
+        state: dict[str, Any] = {
+            "name": str(safe_get(view, "Name", "<view>")),
+            "x_mm": _axis_number(view, "x"),
+            "y_mm": _axis_number(view, "y"),
+            "scale": _axis_number(view, "Scale"),
+            "angle_deg": None if angle is None else round(math.degrees(angle), 4),
+        }
+        for key, member in (("locked", "LockStatus"), ("frame_visible", "FrameVisualization")):
+            try:
+                value = getattr(view, member)
+                state[key] = None if callable(value) else bool(value)
+            except Exception:
+                state[key] = None
+        return state
+
+    def _set_view(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        if not args.get("view_name"):
+            raise InvalidArgument("'view_name' is required (see catia_drawing_list_views).")
+        wanted: dict[str, Any] = {}
+        scale = self._number(args, "scale")
+        if scale is not None:
+            if scale <= 0:
+                raise InvalidArgument("'scale' must be positive (1 = 1:1, 0.5 = 1:2).")
+            wanted["scale"] = scale
+        angle = self._number(args, "angle")
+        if angle is not None:
+            wanted["angle"] = math.radians(angle)
+        for key in ("lock", "frame_visible"):
+            if args.get(key) is not None:
+                if not isinstance(args[key], bool):
+                    raise InvalidArgument(f"'{key}' must be true or false.")
+                wanted[key] = args[key]
+        if args.get("name") is not None:
+            name = str(args["name"]).strip()
+            if not name:
+                raise InvalidArgument("'name' must not be empty.")
+            wanted["name"] = name
+        if not wanted:
+            raise InvalidArgument("Pass at least one of scale, lock, angle, name, frame_visible.")
+        drawing = self._find_active_drawing()
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        view = self._find_view(str(args["view_name"]), args.get("sheet"))
+        missing = [m for k, m in self._VIEW_MEMBERS.items() if k in wanted and not name_exists(view, m)]
+        if missing:
+            raise UnsupportedCapability(
+                f"View '{view.Name}' exposes no {', '.join(missing)} on this release. Nothing was changed."
+            )
+        if "name" in wanted and wanted["name"] != str(view.Name):
+            others = [str(safe_get(v, "Name", "")) for v in iter_items(sheet.Views) if v is not view]
+            if wanted["name"] in others:
+                raise InvalidArgument(f"Sheet '{sheet.Name}' already has a view named '{wanted['name']}'.")
+        before = self._view_state(view)
+        # Unlock first so the other changes can apply; lock last.
+        order = sorted(wanted, key=lambda k: (k == "lock" and wanted[k] is True, k != "lock"))
+        changed: list[str] = []
+        for key in order:
+            member, value = self._VIEW_MEMBERS[key], wanted[key]
+            try:
+                current = getattr(view, member)
+            except Exception:
+                current = None
+            same = (
+                current is not None
+                and (abs(float(current) - value) < 1e-9 if key in ("scale", "angle") else current == value)
+            )
+            if same:
+                continue
+            try:
+                setattr(view, member, value)
+                actual = getattr(view, member)
+            except Exception as error:
+                raise CATIAToolError(
+                    f"Setting {member} = {value!r} on view '{before['name']}' failed: {error}."
+                    + (f" Already changed: {', '.join(changed)}." if changed else " Nothing was changed."),
+                    modified=None if changed else False,
+                ) from error
+            took = abs(float(actual) - value) < 1e-6 if key in ("scale", "angle") else actual == value
+            if not took:
+                raise CATIAToolError(
+                    f"View '{before['name']}': {member} reads {actual!r} after setting {value!r}.",
+                    code="WRONG_GEOMETRY_EFFECT", modified=None,
+                )
+            changed.append(key)
+        warnings: list[str] = []
+        update = None
+        if changed and args.get("update", True) is not False and {"scale", "angle"} & set(changed):
+            try:
+                update = self._run_update("view", drawing, sheet, view, False)["method"]
+            except CATIAToolError as error:
+                warnings.append(f"The view was not regenerated ({error}); run catia_drawing_update.")
+        for key, note in (
+            ("lock", "LockStatus"), ("frame_visible", "FrameVisualization"),
+        ):
+            if key in changed:
+                warnings.append(f"{note} is a V5 DrawingView member, unverified on 3DEXPERIENCE: check with catia_screenshot.")
+        if changed:
+            self.conn.refresh_display()
+        after = self._view_state(view)
+        data = {
+            "view": after["name"], "sheet": str(safe_get(sheet, "Name", "<sheet>")),
+            "changed": changed, "before": before, "after": after, "updated_with": update,
+        }
+        if not changed:
+            return self._result(
+                "catia_drawing_set_view",
+                f"View '{after['name']}' already has these values: nothing written.",
+                data, modified=False,
+            )
+        return self._result(
+            "catia_drawing_set_view",
+            f"View '{before['name']}': set {', '.join(changed)}.", data, warnings=warnings,
+        )
+
+    def _run_update(self, scope: str, drawing: Any, sheet: Any, view: Any, force: bool) -> dict[str, Any]:
+        """Run the first update call of the scope that works. Each candidate
+        is tried only when the object exposes the member."""
+        def member(obj: Any, *path: str) -> Any | None:
+            for name in path:
+                if obj is None or not name_exists(obj, name):
+                    return None
+                obj = getattr(obj, name)
+            return obj
+
+        candidates: list[tuple[str, Any]] = []
+        if scope == "view":
+            if force:
+                candidates.append(("DrawingView.GenerativeBehavior.ForceUpdate", member(view, "GenerativeBehavior", "ForceUpdate")))
+            candidates.append(("DrawingView.GenerativeBehavior.Update", member(view, "GenerativeBehavior", "Update")))
+            candidates.append(("DrawingView.Update", member(view, "Update")))
+        elif scope == "sheet":
+            if force:
+                candidates.append(("DrawingSheet.ForceUpdate", member(sheet, "ForceUpdate")))
+            candidates.append(("DrawingSheet.Update", member(sheet, "Update")))
+        else:
+            candidates.append(("Drawing.Update", member(drawing, "Update")))
+        attempts: list[dict[str, Any]] = []
+        for label, call in candidates:
+            if call is None:
+                attempts.append({"method": label, "available": False})
+                continue
+            try:
+                call()
+            except Exception as error:
+                attempts.append({"method": label, "available": True, "error": str(error)})
+                continue
+            attempts.append({"method": label, "available": True, "ok": True})
+            return {"method": label, "attempts": attempts}
+        tried = "; ".join(
+            f"{a['method']}: {a.get('error', 'not exposed')}" for a in attempts
+        )
+        ran = any(a["available"] for a in attempts)
+        raise CATIAToolError(
+            f"No update call worked for this {scope} ({tried}). Update it in the CATIA UI.",
+            code="COM_ERROR" if ran else "UNSUPPORTED_CAPABILITY",
+            modified=None if ran else False,
+        )
+
+    def _update(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        scope = args.get("scope")
+        if scope is None:
+            scope = "view" if args.get("view_name") else ("sheet" if args.get("sheet") else "drawing")
+        scope = str(scope).strip().lower()
+        if scope not in ("drawing", "sheet", "view"):
+            raise InvalidArgument(f"Unknown scope '{args.get('scope')}'. Use drawing, sheet or view.")
+        if scope == "view" and not args.get("view_name"):
+            raise InvalidArgument("scope 'view' needs 'view_name'.")
+        if scope != "view" and args.get("view_name"):
+            raise InvalidArgument(f"'view_name' goes with scope 'view', not '{scope}'.")
+        if scope == "drawing" and args.get("sheet"):
+            raise InvalidArgument("'sheet' goes with scope 'sheet' or 'view', not 'drawing'.")
+        force = args.get("force") is True
+        drawing = self._find_active_drawing()
+        sheet = self._find_sheet(drawing, args.get("sheet")) if scope != "drawing" else None
+        view = self._find_view(str(args["view_name"]), args.get("sheet")) if scope == "view" else None
+        warnings: list[str] = []
+        fallback = None
+        try:
+            ran = self._run_update(scope, drawing, sheet, view, force)
+        except CATIAToolError as error:
+            if scope == "view" or error.code != "UNSUPPORTED_CAPABILITY":
+                raise
+            # No sheet / drawing level call on this release: regenerate the
+            # generative views one by one.
+            sheets = [sheet] if scope == "sheet" else self._sheets(drawing)
+            done: list[str] = []
+            failed: list[str] = []
+            for s in sheets:
+                for index, v in enumerate(iter_items(s.Views), start=1):
+                    if index <= 2:
+                        continue  # Main and Background views are not generative
+                    try:
+                        self._run_update("view", drawing, s, v, force)
+                        done.append(str(safe_get(v, "Name", "?")))
+                    except CATIAToolError as e:
+                        failed.append(f"{safe_get(v, 'Name', '?')}: {e}")
+            if not done:
+                raise CATIAToolError(
+                    f"{error} No view could be regenerated one by one either"
+                    + (f" ({'; '.join(failed)})." if failed else " (no user views)."),
+                    code="UNSUPPORTED_CAPABILITY", modified=None if failed else False,
+                ) from None
+            ran = {"method": "per view", "attempts": []}
+            fallback = {"views_updated": done, "views_failed": failed}
+            warnings.extend(f"Not regenerated: {f}" for f in failed)
+        if force and "Force" not in ran["method"]:
+            warnings.append("force=true: this release exposes no ForceUpdate for the scope; a plain update ran.")
+        self.conn.refresh_display()
+        target = {
+            "drawing": "the drawing",
+            "sheet": f"sheet '{safe_get(sheet, 'Name', '?')}'",
+            "view": f"view '{safe_get(view, 'Name', '?')}'",
+        }[scope]
+        return self._result(
+            "catia_drawing_update",
+            f"Updated {target} with {ran['method']}.",
+            {
+                "scope": scope,
+                "sheet": None if sheet is None else str(safe_get(sheet, "Name", "<sheet>")),
+                "view": None if view is None else str(safe_get(view, "Name", "<view>")),
+                "method": ran["method"],
+                "attempts": ran["attempts"],
+                "per_view": fallback,
+            },
+            warnings=warnings,
+        )
+
+    @staticmethod
+    def _isometric_vectors(view_from: str) -> list[float]:
+        """The two in-plane vectors (horizontal, vertical on the sheet) of the
+        plane seen from a corner of the part, Z up. For '+x+y+z' this gives
+        (-0.707, 0.707, 0 | -0.408, -0.408, 0.816), the vectors of the V5
+        DefineIsometricView reference example."""
+        match = re.fullmatch(r"([+-])x([+-])y([+-])z", view_from)
+        if not match:
+            raise InvalidArgument(
+                f"Unknown view_from '{view_from}'. Use a corner such as '+x+y+z' or '-x+y+z'."
+            )
+        n = [(1.0 if sign == "+" else -1.0) / math.sqrt(3.0) for sign in match.groups()]
+        dot = n[2]  # z . n
+        v = [-dot * n[0], -dot * n[1], 1.0 - dot * n[2]]
+        length = math.sqrt(sum(c * c for c in v))
+        v = [c / length for c in v]
+        h = [v[1] * n[2] - v[2] * n[1], v[2] * n[0] - v[0] * n[2], v[0] * n[1] - v[1] * n[0]]
+        return [round(c, 9) for c in (*h, *v)]
+
+    def _add_isometric_view(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        view_from = str(args.get("view_from") or "+x+y+z").strip().lower()
+        vectors = self._isometric_vectors(view_from)
+        x = self._number(args, "x")
+        y = self._number(args, "y")
+        x, y = 450.0 if x is None else x, 300.0 if y is None else y
+        scale = self._number(args, "scale")
+        if scale is not None and scale <= 0:
+            raise InvalidArgument("'scale' must be positive.")
+        name = str(args.get("name") or "Isometric View")
+        warnings: list[str] = []
+        if self.conn.is_3dx:
+            editor, source = self._find_source_3dx(args.get("part_name"))
+            source_title = self.plm.title_of(source)
+        else:
+            source = self._find_part_document(args.get("part_name"))
+            source_title = str(source.Name)
+        drawing = self._find_active_drawing()
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        views = sheet.Views
+        before = int(views.Count)
+        legacy = (not self.conn.is_3dx) or (
+            before >= 1 and name_exists(views.Item(1), "GenerativeBehavior")
+        )
+        if legacy:
+            route = "GenerativeBehavior.DefineIsometricView"
+            view = views.Add(name)
+            try:
+                gb = view.GenerativeBehavior
+                if not name_exists(gb, "DefineIsometricView"):
+                    raise UnsupportedCapability(
+                        "This release's GenerativeBehavior exposes no DefineIsometricView."
+                    )
+                try:
+                    gb.Document = source
+                except Exception:
+                    if not self.conn.is_3dx:
+                        raise
+                    gb.Document = self.plm.plm_object_of(source)
+                gb.DefineIsometricView(*vectors)
+                self._place(view, x, y, scale)
+                gb.Update()
+            except Exception as error:
+                # Remove by index (the new view is the last one): removing by
+                # name could take an older view of the same name.
+                removed = False
+                try:
+                    if int(views.Count) == before + 1:
+                        views.Remove(before + 1)
+                        removed = int(views.Count) == before
+                except Exception:
+                    removed = False
+                fate = "The empty view was removed again." if removed else "An empty view was left on the sheet: delete it in CATIA."
+                if isinstance(error, CATIAToolError):
+                    raise amend_error(error, fate, not removed) from None
+                raise CATIAToolError(
+                    f"Creating the isometric view failed: {error}. {fate}", modified=not removed,
+                ) from error
+        else:
+            route = "DrawingDefineGenView.DefineIsometricView"
+            root = self._projected_root_3dx(editor, source, source_title)
+            source_title = self.plm.title_of(root)
+            # Parameter names assumed from DefineFrontView (iListofPrdInst,
+            # iPlane): UNVERIFIED on R428. _bind_factory_call refuses with the
+            # discovered signature, before creating anything, when they differ.
+            view = self._factory_view(
+                sheet, "DefineIsometricView",
+                {"iListofPrdInst": [root], "iPlane": vectors},
+                name, x, y, scale,
+            )
+            warnings.append(
+                "The 3DEXPERIENCE DefineIsometricView call is not field-proven: check the view "
+                "with catia_screenshot."
+            )
+        with after_mutation():
+            after = int(views.Count)
+            if after != before + 1:
+                raise CATIAToolError(
+                    f"The sheet has {after} view(s) after adding the isometric view (was {before}).",
+                    code="FEATURE_NO_EFFECT" if after == before else "COM_ERROR", modified=None,
+                )
+            self.conn.refresh_display()
+            state = self._view_state(view)
+        if state["name"] != name:
+            warnings.append(f"The view is named '{state['name']}', not '{name}'.")
+        if scale is not None and state["scale"] is not None and abs(state["scale"] - scale) > 1e-6:
+            warnings.append(f"The view scale reads {state['scale']:g}, not {scale:g}.")
+        return self._result(
+            "catia_drawing_add_isometric_view",
+            f"Isometric view '{state['name']}' of '{source_title}' (seen from {view_from}) added to "
+            f"sheet '{sheet.Name}' ({route}).",
+            {
+                "view": state["name"],
+                "sheet": str(sheet.Name),
+                "source": source_title,
+                "route": route,
+                "view_from": view_from,
+                "plane_vectors": vectors,
+                "state": state,
+                "views_on_sheet": after,
+            },
+            warnings=warnings,
+        )
+
+    # ── sheets ──
+
+    def _sheet_names(self, drawing: Any) -> list[str]:
+        return [str(safe_get(s, "Name", "")) for s in self._sheets(drawing)]
+
+    def _active_sheet_name(self, drawing: Any) -> str | None:
+        try:
+            return str(self._active_sheet(drawing).Name)
+        except Exception:
+            return None
+
+    def _add_sheet(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        settings = self._sheet_settings(args)
+        name = args.get("name")
+        if name is not None:
+            name = str(name).strip()
+            if not name:
+                raise InvalidArgument("'name' must not be empty.")
+        detail = args.get("detail") is True
+        activate = args.get("activate", True) is not False
+        drawing = self._find_active_drawing()
+        sheets = drawing.Sheets
+        names = self._sheet_names(drawing)
+        if name and name in names:
+            raise InvalidArgument(f"The drawing already has a sheet named '{name}'. Sheets: {', '.join(names)}.")
+        method = "AddDetail" if detail else "Add"
+        if not name_exists(sheets, method):
+            raise UnsupportedCapability(
+                f"This release's sheet collection exposes no {method}: add the sheet in the CATIA UI."
+            )
+        if not name:
+            n = len(names) + 1
+            while f"Sheet.{n}" in names:
+                n += 1
+            name = f"Sheet.{n}"
+        before = int(sheets.Count)
+        previous_active = self._active_sheet_name(drawing)
+        sheet = getattr(sheets, method)(name)
+        with after_mutation():
+            after = int(sheets.Count)
+            if after != before + 1:
+                raise CATIAToolError(
+                    f"Sheets.{method}('{name}') left the drawing with {after} sheet(s) (was {before}).",
+                    code="FEATURE_NO_EFFECT" if after == before else "COM_ERROR", modified=None,
+                )
+            if sheet is None or not name_exists(sheet, "Name"):
+                sheet = sheets.Item(after)
+            warnings: list[str] = []
+            actual = str(safe_get(sheet, "Name", ""))
+            if actual != name:
+                try:
+                    sheet.Name = name
+                    actual = str(sheet.Name)
+                except Exception as error:
+                    warnings.append(f"The sheet could not be named '{name}': {error}.")
+                if actual != name:
+                    warnings.append(f"The sheet is named '{actual}', not '{name}'.")
+            report = self._apply_sheet_settings(sheet, settings) if settings else None
+            if report:
+                warnings.extend(report["warnings"])
+            if activate:
+                try:
+                    sheet.Activate()
+                except Exception as error:
+                    warnings.append(f"The new sheet could not be activated: {error}.")
+            active = self._active_sheet_name(drawing)
+            if activate and active != actual:
+                warnings.append(f"The active sheet reads '{active}', not '{actual}'.")
+            if not activate and previous_active and active != previous_active:
+                # CATIA activates a new sheet by itself; put the previous one back.
+                try:
+                    self._find_sheet(drawing, previous_active).Activate()
+                    active = self._active_sheet_name(drawing)
+                except Exception:
+                    pass
+                if active != previous_active:
+                    warnings.append(f"CATIA activated the new sheet; the active sheet is now '{active}'.")
+            self.conn.refresh_display()
+        return self._result(
+            "catia_drawing_add_sheet",
+            f"{'Detail sheet' if detail else 'Sheet'} '{actual}' added ({after} sheet(s)); active sheet: '{active}'.",
+            {
+                "sheet": actual,
+                "detail": detail,
+                "sheets": self._sheet_names(drawing),
+                "active_sheet": active,
+                "settings": None if report is None else {"applied": report["applied"], "read_back": report["read_back"]},
+            },
+            warnings=[*warnings, "Sheets.Add is a V5 automation call, unverified on 3DEXPERIENCE R428."],
+        )
+
+    def _activate_sheet(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        if not args.get("sheet"):
+            raise InvalidArgument("'sheet' is required (see catia_drawing_list_views).")
+        drawing = self._find_active_drawing()
+        sheet = self._find_sheet(drawing, str(args["sheet"]))
+        name = str(sheet.Name)
+        before = self._active_sheet_name(drawing)
+        if before == name:
+            return self._result(
+                "catia_drawing_activate_sheet", f"Sheet '{name}' is already the active sheet.",
+                {"active_sheet": name, "previous": before, "changed": False}, modified=False,
+            )
+        if not name_exists(sheet, "Activate"):
+            raise UnsupportedCapability(
+                "This release's DrawingSheet exposes no Activate: activate the sheet in the CATIA UI."
+            )
+        sheet.Activate()
+        active = self._active_sheet_name(drawing)
+        if active != name:
+            raise CATIAToolError(
+                f"The active sheet reads '{active}' after activating '{name}'.",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+        self.conn.refresh_display()
+        return self._result(
+            "catia_drawing_activate_sheet", f"Sheet '{name}' is now the active sheet (was '{before}').",
+            {"active_sheet": active, "previous": before, "changed": True},
+        )
+
+    def _rename_sheet(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        new_name = str(args.get("new_name") or "").strip()
+        if not new_name:
+            raise InvalidArgument("'new_name' is required.")
+        drawing = self._find_active_drawing()
+        sheet = self._find_sheet(drawing, args.get("sheet"))
+        old = str(sheet.Name)
+        if old == new_name:
+            return self._result(
+                "catia_drawing_rename_sheet", f"The sheet is already named '{old}'.",
+                {"sheet": old, "previous": old, "changed": False}, modified=False,
+            )
+        if new_name in self._sheet_names(drawing):
+            raise InvalidArgument(f"The drawing already has a sheet named '{new_name}'.")
+        sheet.Name = new_name
+        actual = str(sheet.Name)
+        if actual != new_name:
+            raise CATIAToolError(
+                f"The sheet is named '{actual}' after renaming '{old}' to '{new_name}'.",
+                code="WRONG_GEOMETRY_EFFECT", modified=None,
+            )
+        return self._result(
+            "catia_drawing_rename_sheet", f"Sheet '{old}' renamed to '{actual}'.",
+            {"sheet": actual, "previous": old, "changed": True, "sheets": self._sheet_names(drawing)},
+        )
+
+    @staticmethod
+    def _sheet_contents(sheet: Any) -> dict[str, int]:
+        counts = {"user_views": 0, "texts": 0, "tables": 0, "dimensions": 0}
+        for index, view in enumerate(iter_items(sheet.Views), start=1):
+            if index > 2:
+                counts["user_views"] += 1
+            for key, member in (("texts", "Texts"), ("tables", "Tables"), ("dimensions", "Dimensions")):
+                try:
+                    counts[key] += int(getattr(view, member).Count)
+                except Exception:
+                    continue
+        return counts
+
+    def _delete_sheet(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        if not args.get("sheet"):
+            raise InvalidArgument("'sheet' is required: name the sheet to delete.")
+        drawing = self._find_active_drawing()
+        sheets = drawing.Sheets
+        sheet = self._find_sheet(drawing, str(args["sheet"]))
+        name = str(sheet.Name)
+        all_sheets = self._sheets(drawing)
+        if len(all_sheets) <= 1:
+            raise InvalidArgument("The drawing's only sheet cannot be deleted.")
+        if not name_exists(sheets, "Remove"):
+            raise UnsupportedCapability(
+                "This release's sheet collection exposes no Remove: delete the sheet in the CATIA UI."
+            )
+        try:
+            contents = self._sheet_contents(sheet)
+        except Exception:
+            contents = None
+        if args.get("allow_non_empty") is not True:
+            if contents is None:
+                raise CATIAToolError(
+                    f"The content of sheet '{name}' could not be read, so it is not known to be "
+                    "empty. Nothing was deleted. Pass allow_non_empty=true to delete it anyway.",
+                    code="SHEET_NOT_EMPTY",
+                )
+            if any(contents.values()):
+                listing = ", ".join(f"{count} {key.replace('_', ' ')}" for key, count in contents.items() if count)
+                raise CATIAToolError(
+                    f"Sheet '{name}' is not empty ({listing}). Nothing was deleted. Pass "
+                    "allow_non_empty=true to delete it with its content.",
+                    code="SHEET_NOT_EMPTY",
+                )
+        index = next(i for i, s in enumerate(all_sheets, start=1) if str(safe_get(s, "Name", "")) == name)
+        before = int(sheets.Count)
+        sheets.Remove(index)
+        with after_mutation():
+            after = int(sheets.Count)
+            names = self._sheet_names(drawing)
+            if after != before - 1 or name in names:
+                raise CATIAToolError(
+                    f"Sheets.Remove({index}) left {after} sheet(s) (was {before}); sheets: {', '.join(names)}.",
+                    code="FEATURE_NO_EFFECT" if after == before else "COM_ERROR", modified=None,
+                )
+            self.conn.refresh_display()
+        return self._result(
+            "catia_drawing_delete_sheet",
+            f"Sheet '{name}' deleted ({after} left).",
+            {
+                "deleted": name, "deleted_content": contents, "sheets": names,
+                "active_sheet": self._active_sheet_name(drawing),
+            },
+            warnings=["Sheets.Remove is a V5 automation call, unverified on 3DEXPERIENCE R428."],
+        )
+
+    # ── PDF export ──
+
+    def _pdf_export_target(self, drawing: Any) -> Any | None:
+        """The object whose ExportData writes this drawing: the V5
+        DrawingDocument, or on 3DEXPERIENCE an ActiveDocument that exposes
+        ExportData while this drawing is the active one (none on R428 SP6)."""
+        if name_exists(drawing, "ExportData"):
+            return drawing
+        if not self.conn.is_3dx:
+            return None
+        app = self.conn.app
+        doc = safe_get(app, "ActiveDocument") if name_exists(app, "ActiveDocument") else None
+        if doc is None or not name_exists(doc, "ExportData"):
+            return None
+        try:
+            active = self.conn.active_object()
+        except Exception:
+            return None
+        return doc if self._same_com(active, drawing) else None
+
+    def _export_pdf(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.conn.ensure_connected()
+        tool = "catia_drawing_export_pdf"
+        drawing = self._find_active_drawing()
+        try:
+            sheet = self._active_sheet(drawing)
+        except Exception:
+            sheet = None
+        target = self._pdf_export_target(drawing)
+        capabilities = {
+            "export_data": target is not None,
+            "print_to_file": sheet is not None and name_exists(sheet, "PrintToFile"),
+        }
+        if args.get("probe_only") is True:
+            return self._result(
+                tool,
+                "Export routes of this installation: "
+                + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in capabilities.items())
+                + ". Nothing was written.",
+                {"capabilities": capabilities, "route": None, "files": []}, modified=False,
+            )
+        raw = str(args.get("file_path") or "").strip()
+        if not raw:
+            raise InvalidArgument("'file_path' (absolute path of the .pdf to write) is required.")
+        path = os.path.expanduser(raw)
+        if not os.path.isabs(path):
+            raise InvalidArgument(f"'file_path' must be absolute, got {raw!r}.")
+        if os.path.splitext(path)[1].lower() != ".pdf":
+            raise InvalidArgument(f"'file_path' must end in .pdf, got {raw!r}.")
+        if os.path.exists(path) and args.get("overwrite") is not True:
+            raise InvalidArgument(f"'{path}' already exists. Pass overwrite=true to replace it.")
+        timeout = self._number(args, "timeout")
+        timeout = 60.0 if timeout is None else max(0.0, min(timeout, 600.0))
+        if target is None:
+            if args.get("allow_print_fallback") is True and capabilities["print_to_file"]:
+                printed = json.loads(self._print({"file_path": path, "timeout": timeout}))
+                return self._result(
+                    tool,
+                    f"ExportData is not available here; printed {len(printed['files'])} sheet file(s) "
+                    f"through the active printer '{printed.get('printer')}'.",
+                    {
+                        "capabilities": capabilities, "route": "DrawingSheet.PrintToFile",
+                        "experimental": True, "printer": printed.get("printer"),
+                        "files": printed["files"],
+                    },
+                    warnings=printed["warnings"], modified=False,
+                )
+            raise UnsupportedCapability(
+                "This CATIA exposes no ExportData for the drawing (3DEXPERIENCE automation has "
+                "no file export for drawings on R428 SP6), so no vector PDF can be exported by "
+                "script. Nothing was written. "
+                + (
+                    "Pass allow_print_fallback=true (or use catia_drawing_print) to print each "
+                    "sheet through the active printer; that output may be image-only and "
+                    "letter-sized. "
+                    if capabilities["print_to_file"]
+                    else "DrawingSheet.PrintToFile is not exposed either. "
+                )
+                + "Otherwise export from the CATIA UI."
+            )
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError as e:
+            raise InvalidArgument(f"Cannot create the output folder of '{path}': {e}.") from None
+        before = os.path.getmtime(path) if os.path.exists(path) else None
+        try:
+            target.ExportData(path, "pdf")
+        except Exception as error:
+            raise CATIAToolError(
+                f"ExportData('{path}', 'pdf') failed: {error}. The drawing was not modified.",
+                modified=False,
+            ) from error
+        if not self._wait_for_file(path, before, timeout):
+            raise CATIAToolError(
+                f"ExportData returned but no new file appeared at '{path}' within {timeout:g} s.",
+                code="FEATURE_NO_EFFECT", modified=False,
+            )
+        info, warnings = self._inspect_print(path, self._paper_size_mm(sheet) if sheet is not None else None)
+        if not info.get("pdf"):
+            raise CATIAToolError(
+                f"'{path}' was written but is not a PDF file.", code="WRONG_GEOMETRY_EFFECT", modified=False,
+            )
+        sheet_count = len(self._sheets(drawing))
+        if sheet_count > 1:
+            warnings.append(
+                f"The drawing has {sheet_count} sheets: ExportData writes the active sheet unless "
+                "CATIA's 'multi-sheet document in a single vectorial file' option is on. Check the "
+                "page count."
+            )
+        return self._result(
+            tool,
+            f"Drawing exported to '{path}' with ExportData ({info['bytes']} bytes).",
+            {
+                "capabilities": capabilities, "route": "ExportData",
+                "active_sheet": None if sheet is None else str(safe_get(sheet, "Name", "<sheet>")),
+                "files": [info],
+            },
+            warnings=warnings, modified=False,
+        )

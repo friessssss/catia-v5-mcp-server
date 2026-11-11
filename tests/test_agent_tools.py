@@ -3,6 +3,12 @@ presets, session status, selection, undo/redo and installed API docs.
 
 They use in-memory doubles; they prove orchestration (what is called, what
 is verified, what is returned), not live CATIA behavior.
+
+0.4.0 contract changes reflected here (deliberate): catia_screenshot returns
+one result with the envelope (data = the capture facts) plus the image
+block instead of a bare content list, and takes width/height; catia_undo /
+catia_redo are verified by model fingerprint and answer NO_EFFECT when
+nothing changed. The new perception tools are covered in test_perception.py.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from catia_mcp import apidocs
 from catia_mcp.connection import PLATFORM_3DX, PLATFORM_V5, CATIAConnection
 from catia_mcp.errors import CATIAToolError, InvalidArgument, ObjectNotFound
 from catia_mcp.tools import export as export_module
+from catia_mcp.tools import session as session_module
 from catia_mcp.tools.export import VIEW_PRESETS, ExportTools, orthogonal_up, resolve_view
 from catia_mcp.tools.session import SessionTools
 from tests.fakes import App3DX, Selection, make_part
@@ -27,10 +34,26 @@ from tests.fakes import App3DX, Selection, make_part
 JPEG_BYTES = b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9"
 
 
+def shot(result):
+    """(image block or None, capture facts, warnings) of a screenshot result."""
+    envelope = result.structuredContent
+    assert envelope["tool"] == "catia_screenshot" and envelope["ok"] is True
+    assert envelope["effects"]["modified"] is False
+    assert isinstance(result.content[0], TextContent)
+    assert json.loads(result.content[0].text)["data"] == envelope["data"]
+    images = [c for c in result.content if isinstance(c, ImageContent)]
+    return (images[0] if images else None), envelope["data"], envelope["warnings"]
+
+
 @pytest.fixture(autouse=True)
 def state_home(tmp_path, monkeypatch):
     monkeypatch.setenv("CATIA_MCP_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("CATIA_MCP_API_CHM", raising=False)
+    # No waiting in the offline suite: a missing capture file fails at once
+    # and an unchanged model is not re-read after a pause.
+    monkeypatch.setattr(export_module, "_FILE_WAIT_S", 0.0)
+    monkeypatch.setattr(export_module, "_STALE_RETRY_WAITS_S", (0.0,))
+    monkeypatch.setattr(session_module, "_HISTORY_SETTLE_S", ())
     return tmp_path / "state"
 
 
@@ -107,11 +130,10 @@ def test_screenshot_returns_image_and_verifies_file(tmp_path):
     target = tmp_path / "shots" / "a.jpg"
     result = tools.execute("catia_screenshot", {"file_path": str(target), "view": "front"})
 
-    image, text = result
+    image, info, _ = shot(result)
     assert isinstance(image, ImageContent) and image.mimeType == "image/jpeg"
     assert base64.b64decode(image.data) == JPEG_BYTES
-    assert isinstance(text, TextContent)
-    info = json.loads(text.text)
+    assert info["mode"] == "viewer"
     assert info["path"] == str(target.absolute())
     assert info["view"] == "front" and info["bytes"] == len(JPEG_BYTES)
     assert app.viewer.Viewpoint3D.sight == [0.0, 1.0, 0.0]
@@ -125,8 +147,8 @@ def test_screenshot_default_path_in_captures_dir(state_home):
     result = ExportTools(connection(app, PLATFORM_V5)).execute(
         "catia_screenshot", {"return_image": False, "fit": False}
     )
-    assert len(result) == 1
-    info = json.loads(result[0].text)
+    image, info, _ = shot(result)
+    assert image is None and len(result.content) == 1
     path = Path(info["path"])
     assert path.parent == state_home / "captures" and path.suffix == ".jpg"
     assert path.read_bytes() == JPEG_BYTES
@@ -159,8 +181,9 @@ def test_screenshot_png_without_pillow_saves_jpg(tmp_path, monkeypatch):
     result = ExportTools(connection(app, PLATFORM_V5)).execute(
         "catia_screenshot", {"file_path": str(tmp_path / "p.png")}
     )
-    info = json.loads(result[-1].text)
-    assert info["path"].endswith("p.jpg") and info["warnings"]
+    _, info, warnings = shot(result)
+    assert info["path"].endswith("p.jpg")
+    assert any("Pillow is not installed" in w for w in warnings)
 
 
 def test_screenshot_bmp_without_pillow_returns_jpeg_preview(tmp_path, monkeypatch):
@@ -171,8 +194,9 @@ def test_screenshot_bmp_without_pillow_returns_jpeg_preview(tmp_path, monkeypatc
     )
     formats = [c[1] for c in app.viewer.calls if c[0] == "CaptureToFile"]
     assert formats == [4, 5]
-    assert result[0].mimeType == "image/jpeg"
-    assert json.loads(result[-1].text)["preview_path"].endswith("b.preview.jpg")
+    image, info, _ = shot(result)
+    assert image.mimeType == "image/jpeg"
+    assert info["preview_path"].endswith("b.preview.jpg")
 
 
 def test_screenshot_works_on_3dx(tmp_path):
@@ -183,15 +207,21 @@ def test_screenshot_works_on_3dx(tmp_path):
     result = ExportTools(connection(app, PLATFORM_3DX)).execute(
         "catia_screenshot", {"file_path": str(tmp_path / "s.jpg"), "view": "iso_front_right_top"}
     )
-    assert isinstance(result[0], ImageContent)
+    assert isinstance(shot(result)[0], ImageContent)
 
 
-def test_screenshot_schema_has_no_width_height():
+def test_screenshot_schema_has_explicit_size_mode_and_camera_options():
     tools = {t["name"]: t for t in ExportTools(CATIAConnection()).get_tool_definitions()}
-    props = tools["catia_screenshot"]["inputSchema"]["properties"]
-    assert "width" not in props and "height" not in props
-    assert "required" not in tools["catia_screenshot"]["inputSchema"]
+    schema = tools["catia_screenshot"]["inputSchema"]
+    props = schema["properties"]
+    for name in ("width", "height"):
+        assert props[name]["minimum"] == 32 and props[name]["maximum"] == 4096
+    assert props["mode"]["enum"] == ["viewer", "window"]
+    assert props["restore_camera"]["default"] is True
+    assert "required" not in schema
+    assert tools["catia_screenshot"]["annotations"]["readOnlyHint"] is True
     for definition in tools.values():
+        assert definition["inputSchema"]["additionalProperties"] is False
         Tool(**definition)
 
 
@@ -313,15 +343,25 @@ def test_get_selection_lists_items():
 # ── Undo / redo ──
 
 
-def test_undo_issues_start_command_n_times():
+def test_undo_that_changes_nothing_is_no_effect_and_stops_early():
+    """The double's StartCommand records the command and changes nothing:
+    undo must not claim success, and must not keep issuing commands."""
     app = V5App(v5_part_doc())
     tools = SessionTools(connection(app, PLATFORM_V5))
     result = tools.execute("catia_undo", {"steps": 3})
-    assert app.commands == ["Undo"] * 3
-    assert result["data"] == {"command": "Undo", "issued": 3, "verified": False}
+    assert app.commands == ["Undo"]
+    assert result["ok"] is False and result["code"] == "NO_EFFECT"
+    data = result["data"]
+    assert data["steps_requested"] == 3 and data["steps_issued"] == 1
+    # No change was seen: that is "unknown", never a verified "nothing happened".
+    assert data["steps_applied"] == 0 and data["changed"] is None
+    assert data["verified"] is False and data["steps_unverified"] == 1
+    assert data["fingerprint_before"] == data["fingerprint_after"]
+    assert data["can_undo"] is None and data["can_redo"] is None
     assert result["effects"]["modified"] is None
+    assert result["diagnostics"][0]["mechanism"] == "Application.StartCommand"
     tools.execute("catia_redo", {})
-    assert app.commands[-1] == "Redo" and len(app.commands) == 4
+    assert app.commands[-1] == "Redo" and len(app.commands) == 2
     with pytest.raises(InvalidArgument):
         tools.execute("catia_undo", {"steps": 21})
 
@@ -519,8 +559,9 @@ def test_screenshot_png_with_pillow_keeps_users_bmp(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.capture.bmp"))
     capture = [c for c in app.viewer.calls if c[0] == "CaptureToFile"]
     assert capture[0][1] == 4 and capture[0][2].endswith(".capture.bmp")
-    assert result[0].mimeType == "image/png"
-    assert json.loads(result[-1].text)["returned_image"]["size"] == [256, 256]
+    image, info, _ = shot(result)
+    assert image.mimeType == "image/png"
+    assert info["returned_image"]["size"] == [256, 256]
 
 
 def test_screenshot_rejects_non_integer_max_size(tmp_path):
@@ -609,43 +650,43 @@ class _FakeTypeInfo:
     def __init__(self, kind):
         self.kind = kind
 
-    def GetTypeAttr(self):  # noqa: N802
+    def GetTypeAttr(self):
         attr = [0] * 15
         attr[5] = self.kind
         attr[6] = 1 if self.kind == 4 else 0  # cFuncs
         attr[7] = 2 if self.kind == 0 else 0  # cVars
         return attr
 
-    def GetFuncDesc(self, j):  # noqa: N802
+    def GetFuncDesc(self, j):
         return _FakeFuncDesc(7, 1, [(9, 1), (5, 1)])
 
-    def GetVarDesc(self, j):  # noqa: N802
+    def GetVarDesc(self, j):
         return _FakeVarDesc(100 + j, j)
 
-    def GetNames(self, memid):  # noqa: N802
+    def GetNames(self, memid):
         if memid == 7:
             return ["AddNewPad", "iSketch", "iHeight"]
         return [f"catValue{memid - 100}"]
 
-    def GetDocumentation(self, memid):  # noqa: N802
+    def GetDocumentation(self, memid):
         return ("x", "Creates a new pad." if memid == 7 else "", 0, None)
 
-    def GetRefTypeInfo(self, ref):  # noqa: N802
+    def GetRefTypeInfo(self, ref):
         raise RuntimeError
 
 
 class _FakeTypeLib:
-    def GetDocumentation(self, i):  # noqa: N802
+    def GetDocumentation(self, i):
         return {-1: ("PartTypeLib", ""), 0: ("ShapeFactory", "Part design features"),
                 1: ("CatLimitMode", "")}[i]
 
-    def GetTypeInfoCount(self):  # noqa: N802
+    def GetTypeInfoCount(self):
         return 2
 
-    def GetTypeInfoType(self, i):  # noqa: N802
+    def GetTypeInfoType(self, i):
         return 4 if i == 0 else 0
 
-    def GetTypeInfo(self, i):  # noqa: N802
+    def GetTypeInfo(self, i):
         return _FakeTypeInfo(4 if i == 0 else 0)
 
 
@@ -673,7 +714,7 @@ def test_api_docs_fall_back_to_type_libraries_when_the_chm_will_not_unpack(tmp_p
     assert apidocs.search(index, "AddNewPad")[0]["title"] == "ShapeFactory"
     assert docs.describe()["source"].startswith("CATIA type libraries")
     assert "no HTML pages" in docs.describe()["note"]
-    page, title, text, total, _ = docs.chunk("ShapeFactory")
+    _page, title, text, total, _ = docs.chunk("ShapeFactory")
     assert title == "ShapeFactory" and "AddNewPad" in text and total == len(text)
 
 

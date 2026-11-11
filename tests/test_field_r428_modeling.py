@@ -8,7 +8,6 @@ which order, what is reported); they do not prove live CATIA behavior.
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -76,13 +75,17 @@ def test_3dx_fillet_all_edges_uses_topology_search_and_add_object_to_fillet():
     assert fillet.edges == [f"cgm-edge-{i}" for i in range(1, 13)]
     assert fillet.radius == 5
     assert updates == [fillet]
-    assert "all 12 edges" in result
+    assert result["ok"] and "all 12 edges" in result["message"]
+    assert result["data"]["feature"] == "EdgeFillet.1"
+    assert result["data"]["parameters"]["edge_count"] == 12
 
 
 def test_3dx_list_edges_and_fillet_share_one_enumeration():
     tools, _, created, _ = _box_3dx()
-    edges = json.loads(tools.execute("catia_list_edges", {}))
+    listed = tools.execute("catia_list_edges", {})["data"]
+    edges = listed["cells"]
     assert [e["name"] for e in edges] == [f"Edge.{i}" for i in range(1, 13)]  # not 16
+    assert listed["coverage"] == "final_solid"
     tools.execute("catia_fillet", {"radius": 2, "edge_name": edges[-1]["name"]})
     assert created[0].edges == ["cgm-edge-12"]
 
@@ -99,7 +102,14 @@ def test_3dx_fillet_add_object_refusal_removes_the_partial_fillet():
     tools, part, created, _ = _box_3dx()
     selection = tools.conn.hso
     deleted: list = []
-    selection.Delete = lambda: deleted.extend(selection.items)
+    shapes = part.MainBody.Shapes
+
+    def delete():
+        # The removal is read back from the body, so the double removes.
+        deleted.extend(selection.items)
+        shapes.items[:] = [s for s in shapes.items if s not in selection.items]
+
+    selection.Delete = delete
 
     def refuse(ref):
         raise RuntimeError("bad edge")
@@ -109,12 +119,13 @@ def test_3dx_fillet_add_object_refusal_removes_the_partial_fillet():
     def add(target, propagation, radius):
         fillet = original(target, propagation, radius)
         fillet.AddObjectToFillet = refuse
+        shapes.append(fillet)  # CATIA lists the new feature in its body
         return fillet
 
     part.ShapeFactory.AddNewSolidEdgeFilletWithConstantRadius = add
     with pytest.raises(CATIAToolError) as info:
         tools.execute("catia_fillet", {"radius": 5})
-    assert info.value.code == "FEATURE_UPDATE_FAILED"
+    assert info.value.code == "UPDATE_FAILED"
     assert deleted == [created[0]]
     assert "removed from the tree" in str(info.value)
 
@@ -227,7 +238,16 @@ class M6Hole(ThreadHole):
 
 def test_threaded_hole_sets_standard_designation_depth_and_reads_back():
     rig = _HoleRig(hole_cls=M6Hole)
-    result = rig.hole(diameter=6, depth=60, thread_standard="metric_coarse", designation="M6", thread_depth=60)
+    out = rig.hole(diameter=6, depth=60, thread_standard="metric_coarse", designation="M6", thread_depth=60)
+    result = out["message"]
+    assert out["data"]["parameters"]["thread"] == {
+        "standard": "metric_coarse",
+        "designation": "M6",
+        "thread_depth_mm": 60.0,
+        "thread_diameter_mm": 6.0,
+        "pitch_mm": 1.0,
+    }
+    assert out["data"]["parameters"]["diameter_mm"] == 4.917
     hole = rig.holes[0]
     assert hole.tables == [1]
     assert hole.ThreadingMode == 0  # threaded
@@ -289,7 +309,7 @@ def test_failed_hole_update_removes_only_the_hole_and_reports_sketch_points():
     with pytest.raises(CATIAToolError) as info:
         rig.hole(diameter=6, depth=60)
     error = info.value
-    assert error.code == "FEATURE_UPDATE_FAILED"
+    assert error.code == "UPDATE_FAILED"
     assert rig.deleted == [rig.holes[0]]  # the selection held the hole only
     message = str(error)
     assert "Sketch.3" in message
@@ -314,7 +334,9 @@ def test_through_all_sets_up_to_last_and_skips_the_depth():
     result = rig.hole(diameter=6, through_all=True, thread_depth=60)
     hole = rig.holes[0]
     assert hole.BottomLimit.LimitMode == 2
-    assert "through all" in result
+    assert "through all" in result["message"]
+    assert result["data"]["parameters"]["through_all"] is True
+    assert result["data"]["parameters"]["depth_mm"] is None
     assert hole.ThreadDepth.Value == 60
 
 
@@ -360,7 +382,8 @@ def test_centered_rectangle_adds_width_and_height_length_constraints():
     assert [c.Mode for c in constraints.added] == [0, 0]
     horizontal, vertical = (c.ref[1].coords for c in constraints.added)
     assert horizontal[1] == horizontal[3] and vertical[0] == vertical[2]
-    assert "width 100 mm ('Length.1')" in result and "height 80 mm ('Length.2')" in result
+    message = result["message"]
+    assert "width 100 mm ('Length.1')" in message and "height 80 mm ('Length.2')" in message
 
 
 def test_rectangle_dimensions_can_be_turned_off():
@@ -442,7 +465,7 @@ def test_unreadable_threading_mode_does_not_block_a_plain_hole():
         ThreadingMode = property(_get_mode, _set_mode)
 
     rig = _HoleRig(hole_cls=OpaqueHole)
-    assert "created" in rig.hole(diameter=6, depth=20)
+    assert "created" in rig.hole(diameter=6, depth=20)["message"]
 
 
 def test_sketch_snapshot_evaluates_points_only():

@@ -8,6 +8,7 @@ import pytest
 
 from catia_mcp import guard
 from catia_mcp.server import CATIAMCPServer
+from catia_mcp.tools.introspection import script_reads_only
 
 
 class Entity:
@@ -63,9 +64,83 @@ def test_frozen_or_released_content_is_protected(state):
         guard.check(conn, "catia_save_document", None, False)
 
 
-def test_unsaved_session_content_without_metadata_is_writable():
-    conn = conn_showing()
+def test_unsaved_session_content_without_owner_or_maturity_is_writable():
+    # Live read of an unsaved 3D Shape (R428): the id and title read, the
+    # owner and maturity do not.
+    conn = conn_showing(PLM_ExternalID="prd-new", V_Name="New part")
     assert guard.check(conn, "catia_pad", None, False)["owner"] is None
+
+
+def test_content_of_which_nothing_can_be_read_is_protected():
+    # Every attribute read fails: owner and maturity are unknown, not absent.
+    conn = conn_showing()
+    with pytest.raises(guard.WriteProtected, match="could not be read"):
+        guard.check(conn, "catia_pad", None, False)
+    assert guard.check(conn, "catia_pad", None, True)["unreadable"] is True
+    with pytest.raises(guard.TargetMismatch):
+        guard.check(conn, "catia_pad", "prd-1", False)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "part.Inactivate(pad)",
+        "feat.Isolate()",
+        "doc.Undo()",
+        "sel.Search('x'); sel.Copy()",
+        "editor.ActiveObject.Lock()",
+        "getattr(part, 'Up' + 'date')()",
+        "f = part.Update\nf()",
+        "import os\nos.unlink('x')",
+        "open('x', 'w').write('a')",
+        "import subprocess\nsubprocess.check_output('x')",
+        "import sys\nsys.exit(0)",
+        "exit()",
+        "part().Update()",
+        "x = part()\nx.Name = 'a'",
+        "result = part()\nresult.update()",
+        "d = {}\nd = part()\nd.clear()",
+        "names.add(x)",
+        "sorted(xs, key=p.Delete)",
+        "[g() for g in [part().Update]]",
+        "(lambda g: g())(part().Update)",
+        "math = part()\nmath.Update()",
+        "def f(x): return x\nf = part().Update\nf()",
+        "class A: pass",
+        "vbscript('Sub CATMain()\\nEnd Sub')",
+        "part().Parameters.Item(1).Value = 3",
+        "def broken(:",
+    ],
+)
+def test_script_that_is_not_provably_a_read_counts_as_a_write(code):
+    """The verdict the server's guard, health gate and `modified` claim use."""
+    assert script_reads_only({"code": code}) is False
+    server = CATIAMCPServer(allow_scripts=True)
+    try:
+        assert server._mutates("catia_run_python", {"code": code}) is True
+        assert server._needs_guard("catia_run_python", {"code": code}) is True
+    finally:
+        asyncio.run(server.close())
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = part.Name",
+        "[b.Name for b in part.Bodies]",
+        "doc.Sheets.Item(1).Views.Count",
+        "print(len(items))",
+        "result = catia.Caption",
+        "print(math.sqrt(len(str(part().Name))))",
+    ],
+)
+def test_plain_read_scripts_stay_read_only(code):
+    assert script_reads_only({"code": code}) is True
+
+
+def test_update_or_an_unresolvable_script_is_never_read_only():
+    assert script_reads_only({"code": "x = part.Name", "update": True}) is False
+    assert script_reads_only({}) is False
 
 
 def test_target_id_must_match_the_active_window():
@@ -144,6 +219,7 @@ def test_run_python_is_guarded_and_audited(monkeypatch):
 
 def test_write_tools_advertise_guard_arguments():
     server = CATIAMCPServer()
+    server.toolset = "full"
     tools = {tool.name: tool for tool in server.list_tools()}
     assert "target_id" in tools["catia_pad"].inputSchema["properties"]
     assert "allow_protected_write" in tools["catia_run_python"].inputSchema["properties"]
@@ -307,6 +383,12 @@ def test_read_only_script_may_read_a_released_drawing(monkeypatch):
             assert not read.isError and read.structuredContent["effects"]["modified"] is False
             write = await server.call_tool("catia_run_python", {"code": "catia.Caption = 'x'"})
             assert write.structuredContent["code"] == "WRITE_PROTECTED"
+            # A method that is not a known read is a possible write too.
+            for code in ("doc = catia\ndoc.Undo()", "catia.Isolate()",
+                         "getattr(catia, 'Up' + 'date')()"):
+                unknown = await server.call_tool("catia_run_python", {"code": code})
+                assert unknown.structuredContent["code"] == "WRITE_PROTECTED", code
+                assert unknown.structuredContent["effects"]["modified"] is False
         finally:
             await server.close()
 

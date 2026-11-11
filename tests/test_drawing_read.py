@@ -28,7 +28,10 @@ from tests.fakes import App3DX, Coll, PLMObject, Selection
 
 MUTATIONS: list[str] = []
 _SAFE_PROBES = {"ReferenceRootOccurrenceOf", "InstanceOccurrenceOf", "ReferenceInstanceOf", "Instances",
-                "RepInstances", "GetAttributeValue", "ActiveSheet", "Angle", "GenerativeBehavior"}
+                "RepInstances", "GetAttributeValue", "ActiveSheet", "Angle", "GenerativeBehavior",
+                # 0.4.0: read-only probes for text formatting and annotation controls.
+                "AnchorPosition", "WrappingWidth", "Leaders", "GetParameterOnSubString",
+                "GetFontName", "GetFontSize", "_oleobj_"}
 
 
 class Strict:

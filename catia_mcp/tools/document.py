@@ -5,20 +5,38 @@ Drawing). 3DEXPERIENCE: the same tools map onto PLM services: new content
 through PLMNewService, save through PLMPropagateService (to the 3DSpace
 database), and "documents" are the editors / windows open in the session.
 Database search and open live in tools/plm.py.
+
+Every tool returns a structured operation_result.
+
+Unsaved changes: catia_close_document never drops work silently. It closes
+without a flag only when the document is known to be clean (V5
+Document.Saved; for a V5 product also every other open document, because
+closing a product can unload its children: the refusal lists them, and
+save=true saves only the product and names the others). On 3DEXPERIENCE no documented automation member reports
+whether an editor's content is modified, so "clean" is never assumed there:
+the caller must pass save=true or discard_changes=true, and the refusal
+(UNSAVED_CHANGES) lists what is known to be unsaved (content that never
+reached the database).
+
+Save scope: a 3DEXPERIENCE save propagates every modified object loaded in
+the editor. The preview and the save result name the loaded child references
+(never-saved ones are certain to be written; protected ones are flagged).
 """
 
 from __future__ import annotations
 
-import json
 import os
+import re
 from typing import Any
 
 from catia_mcp.automation import com_name, iter_items, resolves, safe_get
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.errors import (
     AmbiguousTarget,
+    CATIAToolError,
     InvalidArgument,
     ObjectNotFound,
+    UnsavedChanges,
     UnsupportedCapability,
     after_mutation,
 )
@@ -29,6 +47,8 @@ from catia_mcp.plm import (
     PLMSession,
     file_alerts_off,
 )
+from catia_mcp.results import operation_result
+from catia_mcp.tools._contract import READ, WRITE, explicit, hints
 
 
 def _mtime(path: str) -> int | None:
@@ -53,6 +73,37 @@ DB_SAVE_NOTE = (
 )
 
 
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+# Child references named individually in a save preview message (all of them
+# are in data.children).
+_NAMED_CHILDREN = 8
+
+
+def _protected_state(state: str | None) -> bool:
+    from catia_mcp import guard
+
+    return re.sub(r"[\s_-]", "", (state or "").lower()) in guard.PROTECTED_STATES
+
+
+# MCP hints of the tools whose definitions do not carry their own.
+_HINTS = {
+    "catia_connect": hints(False, idempotent=True),
+    "catia_disconnect": hints(False, idempotent=True),
+    "catia_new_part": WRITE,
+    "catia_new_product": WRITE,
+    # Saving publishes to the shared space on 3DEXPERIENCE / overwrites a file.
+    "catia_save_document": hints(False, destructive=True),
+    "catia_get_active_document_info": READ,
+    "catia_activate_document": hints(False, idempotent=True),
+}
+
+
 class DocumentTools:
     """Tools for managing CATIA documents (V5) and editors (3DEXPERIENCE)."""
 
@@ -61,6 +112,9 @@ class DocumentTools:
         self.plm = PLMSession(connection)
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
+        return explicit(self._tool_definitions(), _HINTS)
+
+    def _tool_definitions(self) -> list[dict[str, Any]]:
         return [
             {
                 "name": "catia_connect",
@@ -153,20 +207,28 @@ class DocumentTools:
             {
                 "name": "catia_open_document",
                 "description": (
-                    "Open an existing CATIA document from a file path (.CATPart, "
-                    ".CATProduct, .CATDrawing). On 3DEXPERIENCE, content lives in the "
-                    "database: use catia_open_from_database instead (file opening is "
-                    "attempted only where the installation still exposes Documents.Open)."
+                    "CATIA V5 only: open an existing document from an absolute file path "
+                    "(.CATPart, .CATProduct, .CATDrawing). On 3DEXPERIENCE content lives "
+                    "in the database: this tool fails with UNSUPPORTED_CAPABILITY without "
+                    "touching CATIA; use catia_search_database / catia_open_from_database."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "file_path": {
                             "type": "string",
-                            "description": "Full path to the CATIA document to open",
+                            "description": "Absolute path of the CATIA V5 document to open",
                         },
                     },
                     "required": ["file_path"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Open a V5 document file",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
                 },
             },
             {
@@ -176,8 +238,11 @@ class DocumentTools:
                     "given. 3DEXPERIENCE: saves (propagates) the active editor's content "
                     "to the 3DSpace database; file_path is not accepted there (use "
                     "catia_export to write a file). It writes every modified object "
-                    "loaded in that editor (also children), but the write guard only "
-                    "checks the root object: use preview first. " + DB_SAVE_NOTE
+                    "loaded in that editor (also children), while the write guard only "
+                    "checks the root object: use preview first. The preview and the "
+                    "result list the loaded child references in data.children "
+                    "(never_saved ones will be created; protected ones are flagged). "
+                    + DB_SAVE_NOTE
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -190,8 +255,9 @@ class DocumentTools:
                             "type": "boolean",
                             "description": (
                                 "Only report what would be written (title, PLM id, owner, "
-                                "maturity); save nothing. Use it before a 3DEXPERIENCE save: "
-                                "saving publishes to the shared collaborative space."
+                                "maturity, loaded children); save nothing. Use it before a "
+                                "3DEXPERIENCE save: saving publishes to the shared "
+                                "collaborative space."
                             ),
                         },
                     },
@@ -201,30 +267,75 @@ class DocumentTools:
                 "name": "catia_close_document",
                 "description": (
                     "Close the active document (V5) or the active editor window "
-                    "(3DEXPERIENCE). Unsaved 3DEXPERIENCE changes are discarded unless "
-                    "save=true."
+                    "(3DEXPERIENCE). Never drops work silently: a document with unsaved "
+                    "changes, or whose state cannot be read (always the case on "
+                    "3DEXPERIENCE), is only closed with save=true (save first; publishes "
+                    "to the database on 3DEXPERIENCE) or discard_changes=true (lose the "
+                    "changes). Otherwise it fails with UNSAVED_CHANGES and closes nothing. "
+                    "V5 product: other open documents with unsaved changes (children the "
+                    "close can unload) also cause the refusal and are listed; save=true "
+                    "saves only the product itself and reports the others in "
+                    "data.other_unsaved_documents. Ask the user which one they want."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "save": {
                             "type": "boolean",
-                            "description": "Whether to save before closing (default: false)",
+                            "description": "Save before closing (default false)",
                             "default": False,
                         },
+                        "discard_changes": {
+                            "type": "boolean",
+                            "description": (
+                                "Close without saving and lose unsaved changes (default "
+                                "false). Only with the user's explicit consent."
+                            ),
+                            "default": False,
+                        },
+                        # Declared here because this tool is exempt from the
+                        # generic guard wiring; the server applies the guard
+                        # (and consumes both) when save=true.
+                        "target_id": {
+                            "type": "string",
+                            "description": (
+                                "With save=true: PLM_ExternalID or exact title the save must "
+                                "apply to; refused if another window is active."
+                            ),
+                        },
+                        "allow_protected_write": {
+                            "type": "boolean",
+                            "description": (
+                                "With save=true: override the write guard for content owned "
+                                "by another user or Frozen/Released/Obsolete."
+                            ),
+                        },
                     },
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Close the active document",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
                 },
             },
             {
                 "name": "catia_list_documents",
                 "description": (
-                    "List open documents (V5) or open editors with their content type "
-                    "and title (3DEXPERIENCE)."
+                    "List open documents (V5) or open editors (3DEXPERIENCE) with type, "
+                    "title, PLM id, revision, maturity, is_active and is_modified. "
+                    "is_modified is true / false on V5 (Document.Saved); on 3DEXPERIENCE "
+                    "it is true for content never saved to the database and null "
+                    "(unknown) otherwise, because no documented member reports it."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": False,
                 },
+                "annotations": {"title": "List open documents", **_READ_ONLY},
             },
             {
                 "name": "catia_get_active_document_info",
@@ -262,12 +373,13 @@ class DocumentTools:
             },
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         match tool_name:
             case "catia_connect":
-                return self.conn.connect()
+                return self._connection_result(tool_name, self.conn.connect())
             case "catia_disconnect":
-                return self.conn.disconnect()
+                return self._connection_result(tool_name, self.conn.disconnect())
             case "catia_new_part":
                 return self._new_part(arguments.get("name"), arguments.get("plm_type") or "auto")
             case "catia_new_product":
@@ -279,19 +391,44 @@ class DocumentTools:
                     arguments.get("file_path"), bool(arguments.get("preview", False))
                 )
             case "catia_close_document":
-                return self._close_document(arguments.get("save", False))
+                return self._close_document(
+                    bool(arguments.get("save", False)), bool(arguments.get("discard_changes", False))
+                )
             case "catia_list_documents":
                 return self._list_documents()
             case "catia_get_active_document_info":
                 return self._get_active_document_info()
             case "catia_activate_document":
-                return self._activate_document(arguments["name"])
+                message, data = self._activate_details(arguments["name"])
+                return self._ok("catia_activate_document", message, data, modified=False)
             case _:
                 raise ValueError(f"Unknown document tool: {tool_name}")
 
+    @staticmethod
+    def _ok(
+        tool: str,
+        message: str,
+        data: dict[str, Any],
+        *,
+        modified: bool | None,
+        warnings: list[str] | None = None,
+        code: str = "OK",
+    ) -> dict[str, Any]:
+        return operation_result(
+            tool=tool, ok=True, code=code, message=message, data=data, modified=modified, warnings=warnings
+        )
+
+    def _connection_result(self, tool: str, message: str) -> dict[str, Any]:
+        connected = bool(self.conn.is_connected)
+        data: dict[str, Any] = {"connected": connected}
+        if connected:
+            data["platform"] = self.conn.platform
+            data["platform_label"] = self.conn.platform_label
+        return self._ok(tool, str(message), data, modified=False)
+
     # ── New ──
 
-    def _new_part(self, name: str | None = None, plm_type: str = "auto") -> str:
+    def _new_part(self, name: str | None = None, plm_type: str = "auto") -> dict[str, Any]:
         self.conn.ensure_connected()
         if self.conn.is_3dx:
             return self._new_part_3dx(name, plm_type)
@@ -299,17 +436,32 @@ class DocumentTools:
             raise InvalidArgument("plm_type applies to 3DEXPERIENCE only; omit it on CATIA V5.")
         docs = self.conn.documents
         doc = docs.Add("Part")
+        warnings: list[str] = []
         rename_note = ""
         if name:
             try:
                 doc.Part.Name = name
             except Exception as e:
                 rename_note = f" (rename to '{name}' not supported by this CATIA version: {e})"
+                warnings.append(rename_note.strip(" ()"))
         part_name = doc.Part.Name
         self.conn.refresh_display()
-        return f"Created new Part document: '{part_name}'{rename_note}"
+        return self._ok(
+            "catia_new_part",
+            f"Created new Part document: '{part_name}'{rename_note}",
+            {
+                "platform": "V5",
+                "kind": "part",
+                "name": str(part_name),
+                "document": com_name(doc, str(part_name)),
+                "requested_name": name,
+                "saved": False,
+            },
+            modified=True,
+            warnings=warnings,
+        )
 
-    def _new_part_3dx(self, name: str | None, plm_type: str) -> str:
+    def _new_part_3dx(self, name: str | None, plm_type: str) -> dict[str, Any]:
         # Refusals raise at once and are cached per connection (plm.py), so
         # a site without the 3D Part role no longer waits ~55 s per call.
         created, note = self.plm.create_part(plm_type)
@@ -317,10 +469,31 @@ class DocumentTools:
             part = self.conn.get_active_part()
             title = self._apply_title(name, part)
         self.conn.refresh_display()
-        return (
+        return self._ok(
+            "catia_new_part",
             f"Created new {created} '{title}' in the session (not yet saved to the "
-            f"database)." + (f" {note}" if note else "")
+            f"database)." + (f" {note}" if note else ""),
+            {
+                "platform": "3DEXPERIENCE",
+                "kind": "part",
+                "created_type": created,
+                "title": title,
+                "requested_name": name,
+                "object": self._active_summary(),
+                "saved": False,
+                "note": note or None,
+            },
+            modified=True,
+            warnings=[note] if note else None,
         )
+
+    def _active_summary(self) -> dict[str, Any]:
+        """Normalized PLM summary of the active editor's object (best effort)."""
+        try:
+            plm_object = self.plm.plm_object_of(self.conn.active_object())
+            return self.plm.summary(plm_object) if plm_object is not None else {}
+        except Exception:
+            return {}
 
     def _apply_title(self, name: str | None, part: Any) -> str:
         """Set V_Name on the new content: the reference (3D Part, product) or
@@ -332,15 +505,18 @@ class DocumentTools:
             if plm_object is not None:
                 targets.append(plm_object)
             rep = safe_get(part, "Parent") if part is not None else None
-            if rep is not None and resolves(rep, "SetAttributeValue"):
-                if not any(_same(rep, t) for t in targets):
-                    targets.append(rep)
+            if (
+                rep is not None
+                and resolves(rep, "SetAttributeValue")
+                and not any(_same(rep, t) for t in targets)
+            ):
+                targets.append(rep)
             applied = [self.plm.set_title(t, name) for t in targets]
             if not any(applied):
                 return f"{self.plm.title_of(active)} (title '{name}' could not be applied)"
         return self.plm.title_of(active)
 
-    def _new_product(self, name: str | None = None, plm_type: str = "auto") -> str:
+    def _new_product(self, name: str | None = None, plm_type: str = "auto") -> dict[str, Any]:
         self.conn.ensure_connected()
         if self.conn.is_3dx:
             # Refused types are cached on disk (each refusal shows a licence
@@ -350,9 +526,22 @@ class DocumentTools:
                 title = self._apply_title(name, None)
             self.conn.refresh_display()
             label = "Physical Product" if created == "VPMReference" else f"Physical Product ({created})"
-            return (
+            return self._ok(
+                "catia_new_product",
                 f"Created new {label} '{title}' in the session (not yet saved)."
-                + (f" {note}" if note else "")
+                + (f" {note}" if note else ""),
+                {
+                    "platform": "3DEXPERIENCE",
+                    "kind": "product",
+                    "created_type": created,
+                    "title": title,
+                    "requested_name": name,
+                    "object": self._active_summary(),
+                    "saved": False,
+                    "note": note or None,
+                },
+                modified=True,
+                warnings=[note] if note else None,
             )
         if plm_type != "auto":
             raise InvalidArgument("plm_type applies to 3DEXPERIENCE only; omit it on CATIA V5.")
@@ -372,18 +561,36 @@ class DocumentTools:
                     )
         product_name = doc.Product.Name
         self.conn.refresh_display()
-        return f"Created new Product (assembly) document: '{product_name}'{rename_note}"
+        return self._ok(
+            "catia_new_product",
+            f"Created new Product (assembly) document: '{product_name}'{rename_note}",
+            {
+                "platform": "V5",
+                "kind": "product",
+                "name": str(product_name),
+                "document": com_name(doc, str(product_name)),
+                "requested_name": name,
+                "saved": False,
+            },
+            modified=True,
+            warnings=[rename_note.strip(" ()")] if rename_note else None,
+        )
 
-    # ── Open / save / close ──
+    # ── Open ──
 
-    def _open_document(self, file_path: str) -> str:
+    def _open_document(self, file_path: str) -> dict[str, Any]:
         self.conn.ensure_connected()
-        if self.conn.is_3dx and not resolves(self.conn.app, "Documents"):
+        if self.conn.is_3dx:
+            # Never Documents.Open on 3DEXPERIENCE: R428 still exposes a
+            # compatibility Documents collection, and a file open there
+            # either fails deep in COM or imports content the user did not
+            # ask to bring into the database session.
             raise UnsupportedCapability(
-                "This 3DEXPERIENCE installation does not open files through "
-                "automation: content lives in the database. Use "
-                "catia_search_database / catia_open_from_database, or import the file "
-                "in the CATIA UI first."
+                "catia_open_document opens CATIA V5 files; on 3DEXPERIENCE content lives "
+                "in the 3DSpace database. Nothing was opened. Find the object with "
+                "catia_search_database and open it with catia_open_from_database (by "
+                "title, plm_external_id or physical_id). To bring a V5 file into the "
+                "database, import it in the CATIA UI first."
             )
         # Refuse a missing file before Documents.Open: on a bad path it raises
         # a bare COM error (or a modal on some releases). CATIA resolves a
@@ -403,14 +610,78 @@ class DocumentTools:
             )
         docs = self.conn.documents
         doc = docs.Open(file_path)
-        return f"Opened document: '{doc.Name}' from {file_path}"
+        with after_mutation():
+            name = com_name(doc, os.path.basename(file_path))
+            data = {
+                "platform": "V5",
+                "name": name,
+                "path": str(safe_get(doc, "FullName", "") or file_path),
+                "type": self._v5_type(doc),
+            }
+        return self._ok(
+            "catia_open_document", f"Opened document: '{name}' from {file_path}", data, modified=False
+        )
 
-    def _describe_save_target(self) -> str:
+    # ── Modification state ──
+
+    @staticmethod
+    def _v5_type(doc: Any) -> str:
+        if resolves(doc, "Part"):
+            return "CATPart"
+        if resolves(doc, "Product"):
+            return "CATProduct"
+        if resolves(doc, "Sheets"):
+            return "CATDrawing"
+        return "Other"
+
+    @staticmethod
+    def _v5_state(doc: Any) -> dict[str, Any]:
+        """V5 Document.Saved: False when the document has unsaved changes."""
+        saved = safe_get(doc, "Saved")
+        if isinstance(saved, (bool, int)):
+            return {"is_modified": not bool(saved), "is_modified_source": "Document.Saved"}
+        return {"is_modified": None, "is_modified_source": None}
+
+    def _editor_state(self, editor: Any, is_active: bool) -> dict[str, Any]:
+        """Modification state of a 3DEXPERIENCE editor's content.
+
+        No documented automation member reports it, so the answer is True
+        (content that never reached the database, or the compatibility
+        document says it is unsaved) or None (unknown); never False."""
+        obj = safe_get(editor, "ActiveObject")
+        plm_object = None
+        if obj is not None:
+            try:
+                plm_object = self.plm.plm_object_of(obj)
+            except Exception:
+                plm_object = None
+        if plm_object is not None and self.plm.never_saved(plm_object):
+            return {
+                "is_modified": True,
+                "is_modified_source": "never saved to the database (no owner / maturity yet)",
+            }
+        if is_active:
+            # UNVALIDATED LIVE: R428 exposes a compatibility document; its
+            # Saved flag is only trusted when it says "unsaved".
+            document = safe_get(self.conn.app, "ActiveDocument")
+            if document is not None and safe_get(document, "Saved") is False:
+                return {"is_modified": True, "is_modified_source": "ActiveDocument.Saved"}
+        return {"is_modified": None, "is_modified_source": None}
+
+    # ── Save ──
+
+    def _save_target(self) -> dict[str, Any] | None:
         from catia_mcp import guard
 
         try:
-            target = guard.active_target(self.conn)
+            return guard.active_target(self.conn)
         except Exception:  # noqa: BLE001 -- description only
+            return None
+
+    def _describe_save_target(self, target: dict[str, Any] | None = None) -> str:
+        if target is None:
+            target = self._save_target()
+        if target is None:
             return ""
         parts = [f"id {target['id'] or 'not yet in the database'}"]
         if target["owner"]:
@@ -419,7 +690,97 @@ class DocumentTools:
             parts.append(f"maturity {target['state']}")
         return " (" + ", ".join(parts) + ")"
 
-    def _save_document(self, file_path: str | None = None, preview: bool = False) -> str:
+    def _save_scope(self) -> dict[str, Any]:
+        """Child references loaded in the active 3DEXPERIENCE editor that a
+        save also writes when they are modified. Read-only, best effort."""
+        from catia_mcp import guard
+
+        scope: dict[str, Any] = {
+            "children": [],
+            "children_complete": True,
+            "never_saved": [],
+            "protected": [],
+            "available": False,
+        }
+        try:
+            root = self.plm.root_occurrence_of(self.conn.active_editor)
+            if root is None:
+                scope["available"] = True  # 3D Shape / drawing: no children
+                return scope
+            rows, complete = self.plm.loaded_references(root)
+        except Exception as error:  # noqa: BLE001 -- the preview must still answer
+            scope["error"] = str(error)
+            return scope
+        user = guard.current_user()
+        for row in rows:
+            reasons = []
+            owner = row.get("owner")
+            if owner and user and not guard.same_user(str(owner), user):
+                reasons.append(f"owned by {owner}")
+            if _protected_state(row.get("maturity")):
+                reasons.append(f"maturity {row['maturity']}")
+            row["protected"] = "; ".join(reasons) or None
+            row["write_state"] = (
+                "never saved: will be created in the database"
+                if row["never_saved"]
+                else "written only if modified (modification state is not readable)"
+            )
+            label = str(row.get("title") or row.get("name") or "<unnamed>")
+            if row["never_saved"]:
+                scope["never_saved"].append(label)
+            if row["protected"]:
+                scope["protected"].append(f"{label} ({row['protected']})")
+        scope.update(children=rows, children_complete=complete, available=True)
+        return scope
+
+    @staticmethod
+    def _scope_text(scope: dict[str, Any]) -> str:
+        if not scope["available"]:
+            return " The loaded children could not be listed."
+        children = scope["children"]
+        if not children:
+            return ""
+
+        def named(labels: list[str]) -> str:
+            shown = ", ".join(labels[:_NAMED_CHILDREN])
+            return shown + (f", and {len(labels) - _NAMED_CHILDREN} more" if len(labels) > _NAMED_CHILDREN else "")
+
+        text = (
+            f" {len(children)} child reference(s) are loaded in this editor"
+            + ("" if scope["children_complete"] else " (list truncated)")
+            + "; a save also writes every modified one."
+        )
+        if scope["never_saved"]:
+            text += f" Never saved, will be created: {named(scope['never_saved'])}."
+        if scope["protected"]:
+            text += f" Protected, written only if modified: {named(scope['protected'])}."
+        return text
+
+    @staticmethod
+    def _scope_warnings(scope: dict[str, Any]) -> list[str]:
+        warnings = []
+        if not scope["available"]:
+            warnings.append(
+                "The child references loaded in this editor could not be listed"
+                + (f" ({scope['error']})" if scope.get("error") else "")
+                + "; the save scope beyond the root object is unknown."
+            )
+        if scope["protected"]:
+            warnings.append(
+                "Loaded children owned by another user or Frozen/Released/Obsolete: "
+                + "; ".join(scope["protected"])
+                + ". The write guard checks only the root object; a save writes these too "
+                "if they were modified in this session."
+            )
+        if scope["children"]:
+            warnings.append(
+                "Which loaded children are modified cannot be read through the automation "
+                "API: only never-saved children are certain to be written."
+            )
+        return warnings
+
+    def _save_document(self, file_path: str | None = None, preview: bool = False) -> dict[str, Any]:
+        tool = "catia_save_document"
         if self.conn.is_3dx:
             if file_path:
                 raise InvalidArgument(
@@ -428,23 +789,70 @@ class DocumentTools:
                     "STEP/STL/... file."
                 )
             title = self.plm.title_of(self.conn.active_object())
-            details = self._describe_save_target()
+            target = self._save_target()
+            details = self._describe_save_target(target)
+            scope = self._save_scope()
+            data: dict[str, Any] = {
+                "platform": "3DEXPERIENCE",
+                "preview": preview,
+                "saved": False,
+                "root": {"title": title, **(target or {})},
+                "children": scope["children"],
+                "children_complete": scope["children_complete"],
+                "children_never_saved": scope["never_saved"],
+                "children_protected": scope["protected"],
+            }
+            warnings = self._scope_warnings(scope)
             if preview:
-                return (
+                return self._ok(
+                    tool,
                     f"Preview, nothing saved: saving would propagate '{title}'{details} and "
                     "the modified content loaded in its editor to the shared 3DEXPERIENCE "
-                    "database, under your name. Call again without preview to save."
+                    "database, under your name." + self._scope_text(scope)
+                    + " Call again without preview to save.",
+                    data,
+                    modified=False,
+                    warnings=warnings,
                 )
             self.plm.propagate()
-            return (
+            data["saved"] = True
+            return self._ok(
+                tool,
                 f"Saved '{title}'{details} (active editor content) to the 3DEXPERIENCE "
-                "database."
+                "database." + self._scope_text(scope),
+                data,
+                modified=True,
+                warnings=warnings,
             )
-        if preview:
-            doc = self.conn.active_document
-            where = file_path or str(safe_get(doc, "FullName", "") or "its current file")
-            return f"Preview, nothing saved: would write '{com_name(doc)}' to {where}."
         doc = self.conn.active_document
+        others = self._v5_other_unsaved(doc)
+        other_warning = (
+            [
+                "Other open documents have unsaved changes that this save does not write: "
+                + ", ".join(others)
+                + "."
+            ]
+            if others
+            else []
+        )
+        if preview:
+            where = file_path or str(safe_get(doc, "FullName", "") or "its current file")
+            return self._ok(
+                tool,
+                f"Preview, nothing saved: would write '{com_name(doc)}' to {where}."
+                + (f" Not written by this save (unsaved): {', '.join(others)}." if others else ""),
+                {
+                    "platform": "V5",
+                    "preview": True,
+                    "saved": False,
+                    "document": com_name(doc),
+                    "path": where,
+                    **self._v5_state(doc),
+                    "other_unsaved_documents": others,
+                },
+                modified=False,
+                warnings=other_warning,
+            )
         # DisplayFileAlerts=False: an overwrite / "save in a newer level"
         # prompt would otherwise block SaveAs/Save, and the worker with it.
         # With alerts off, SaveAs overwrites an existing file silently.
@@ -475,69 +883,262 @@ class DocumentTools:
                         modified=None,
                     )
             note = ""
+            overwritten: bool | None = None
+            warnings = list(other_warning)
             if before_mtime is not None:
+                overwritten = after_mtime != before_mtime
                 note = (
                     " (an existing file was overwritten)"
-                    if after_mtime != before_mtime
+                    if overwritten
                     else " (warning: a file already existed there and its modification "
                     "time did not change, so the save could not be confirmed)"
                 )
-            return f"Document saved as: {file_path}{note}"
+                if not overwritten:
+                    warnings.append(
+                        "A file already existed at the path and its modification time did "
+                        "not change: the save could not be confirmed."
+                    )
+            return self._ok(
+                tool,
+                f"Document saved as: {file_path}{note}",
+                {
+                    "platform": "V5",
+                    "preview": False,
+                    "saved": True,
+                    "save_confirmed": overwritten is not False,
+                    "path": file_path,
+                    "existing_file_overwritten": overwritten,
+                    "other_unsaved_documents": others,
+                },
+                modified=True,
+                warnings=warnings,
+            )
         with file_alerts_off(self.conn.app):
             doc.Save()
-        return f"Document '{doc.Name}' saved"
+        name = com_name(doc)
+        return self._ok(
+            tool,
+            f"Document '{name}' saved",
+            {
+                "platform": "V5",
+                "preview": False,
+                "saved": True,
+                "document": name,
+                "path": str(safe_get(doc, "FullName", "") or "") or None,
+                "other_unsaved_documents": others,
+            },
+            modified=True,
+            warnings=other_warning,
+        )
 
-    def _close_document(self, save: bool = False) -> str:
-        if self.conn.is_3dx:
-            title = self.plm.title_of(self.conn.active_object())
-            if save:
-                self.plm.propagate()
-            with file_alerts_off(self.conn.app):
-                self.conn.active_window.Close()
-            return f"Editor '{title}' closed" + (
-                " (saved to the database first)" if save else " (unsaved changes discarded)"
+    def _v5_other_unsaved(self, active: Any) -> list[str]:
+        """Names of other open V5 documents whose Saved flag is False (a
+        Product save does not write its modified children)."""
+        names: list[str] = []
+        try:
+            documents = list(iter_items(self.conn.app.Documents))
+        except Exception:
+            return names
+        active_name = com_name(active, "")
+        for document in documents:
+            name = com_name(document, "")
+            if not name or name == active_name:
+                continue
+            if self._v5_state(document)["is_modified"]:
+                names.append(name)
+        return names
+
+    # ── Close ──
+
+    def _close_document(self, save: bool = False, discard_changes: bool = False) -> dict[str, Any]:
+        tool = "catia_close_document"
+        if save and discard_changes:
+            raise InvalidArgument(
+                "save and discard_changes contradict each other: pass save=true to keep "
+                "the changes or discard_changes=true to lose them."
             )
+        if self.conn.is_3dx:
+            return self._close_editor(save, discard_changes)
         doc = self.conn.active_document
-        name = doc.Name
+        name = com_name(doc)
+        state = self._v5_state(doc)
+        # Closing a product unloads the child documents it loaded; with the
+        # alerts off nothing would ask about their unsaved changes.
+        # UNVALIDATED LIVE: which of the other documents the close unloads.
+        others = self._v5_other_unsaved(doc) if self._v5_is_product(doc, name) else []
+        if not save and not discard_changes and (state["is_modified"] is not False or others):
+            dirty = (
+                [{"name": name, "reason": "unsaved changes (Document.Saved is False)"}]
+                if state["is_modified"]
+                else []
+            )
+            dirty.extend(
+                {
+                    "name": other,
+                    "reason": "unsaved changes in another open document (Document.Saved is "
+                    "False); closing the product may unload it",
+                }
+                for other in others
+            )
+            self._refuse_close(name, {**state, "is_modified": True} if others else state, dirty)
         # Alerts off: Close on a modified document would otherwise ask
-        # "save changes?" and block; with save=false the changes are dropped.
+        # "save changes?" and block; with discard_changes the changes are dropped.
         with file_alerts_off(self.conn.app):
             if save:
                 doc.Save()
             doc.Close()
-        return f"Document '{name}' closed" + (" (saved)" if save else "")
+        discarded = bool(discard_changes and state["is_modified"] is not False)
+        warnings: list[str] = []
+        if others and save:
+            warnings.append(
+                "Other open documents have unsaved changes that this save does not write: "
+                + ", ".join(others)
+                + ". If the closed product was the only thing keeping them loaded, those "
+                "changes are lost; a document still listed by catia_list_documents can be "
+                "activated and saved."
+            )
+        elif others:
+            warnings.append(
+                "Other open documents had unsaved changes that may be lost with the closed "
+                "product (it can unload them): " + ", ".join(others) + "."
+            )
+        return self._ok(
+            tool,
+            f"Document '{name}' closed"
+            + (" (saved)" if save else " (unsaved changes discarded)" if discarded else "")
+            + (
+                f"; {len(others)} other document(s) with unsaved changes were not saved"
+                if others
+                else ""
+            ),
+            {
+                "platform": "V5",
+                "closed": name,
+                "saved": save,
+                "changes_discarded": discarded if state["is_modified"] else (None if discarded else False),
+                "was_modified": state["is_modified"],
+                "was_modified_source": state["is_modified_source"],
+                "other_unsaved_documents": others,
+            },
+            modified=bool(save),
+            warnings=warnings,
+        )
+
+    @staticmethod
+    def _v5_is_product(doc: Any, name: str) -> bool:
+        """Whether a V5 document is a product (its close can unload children)."""
+        return name.lower().endswith(".catproduct") or safe_get(doc, "Product") is not None
+
+    def _refuse_close(self, title: str, state: dict[str, Any], dirty: list[dict[str, Any]]) -> None:
+        data = {"document": title, "is_modified": state["is_modified"], "dirty": dirty}
+        choice = (
+            "Nothing was closed. Ask the user, then pass save=true to save first or "
+            "discard_changes=true to close and lose the changes."
+        )
+        if state["is_modified"]:
+            listing = "; ".join(f"{d['name']}: {d['reason']}" for d in dirty)
+            raise UnsavedChanges(
+                f"'{title}' has unsaved changes ({listing}). {choice}", data=data
+            )
+        raise UnsavedChanges(
+            f"Whether '{title}' has unsaved changes cannot be read through the automation "
+            f"API, so it is treated as possibly modified. {choice}",
+            data=data,
+        )
+
+    def _close_editor(self, save: bool, discard_changes: bool) -> dict[str, Any]:
+        tool = "catia_close_document"
+        editor = self.conn.active_editor
+        title = self.plm.title_of(self.conn.active_object())
+        state = self._editor_state(editor, True)
+        if not save and not discard_changes:
+            dirty = []
+            if state["is_modified"]:
+                dirty.append({"name": title, "reason": state["is_modified_source"]})
+            scope = self._save_scope()
+            dirty.extend(
+                {"name": label, "reason": "child never saved to the database"}
+                for label in scope["never_saved"]
+            )
+            self._refuse_close(title, {**state, "is_modified": state["is_modified"] or (True if dirty else None)}, dirty)
+        target = self._save_target()
+        windows_before = self._window_count()
+        if save:
+            self.plm.propagate()
+        try:
+            with file_alerts_off(self.conn.app):
+                self.conn.active_window.Close()
+        except CATIAToolError:
+            raise
+        except Exception as error:
+            if save:
+                raise CATIAToolError(
+                    f"'{title}' was saved to the database, but its window could not be "
+                    f"closed ({error}).",
+                    code="CLOSE_FAILED",
+                    modified=True,
+                ) from error
+            raise
+        windows_after = self._window_count()
+        warnings: list[str] = []
+        if windows_before is not None and windows_after is not None and windows_after >= windows_before:
+            warnings.append(
+                "The number of open windows did not decrease after Close: check "
+                "catia_list_documents (CATIA may be showing a dialog)."
+            )
+        return self._ok(
+            tool,
+            f"Editor '{title}' closed"
+            + (" (saved to the database first)" if save else " (unsaved changes discarded)"),
+            {
+                "platform": "3DEXPERIENCE",
+                "closed": {"title": title, **(target or {})},
+                "saved": save,
+                "changes_discarded": None if save else (True if state["is_modified"] else None),
+                "was_modified": state["is_modified"],
+                "was_modified_source": state["is_modified_source"],
+                "windows_before": windows_before,
+                "windows_after": windows_after,
+            },
+            modified=bool(save),
+            warnings=warnings,
+        )
+
+    def _window_count(self) -> int | None:
+        try:
+            return int(self.conn.app.Windows.Count)
+        except Exception:
+            return None
 
     # ── List / info / activate ──
 
-    def _list_documents(self) -> str:
+    def _list_documents(self) -> dict[str, Any]:
         self.conn.ensure_connected()
         if self.conn.is_3dx:
             return self._list_editors()
         docs = self.conn.documents
+        active_name = com_name(safe_get(self.conn.app, "ActiveDocument"), "")
         result = []
         for i in range(1, docs.Count + 1):
             doc = docs.Item(i)
-            doc_info = {
-                "name": doc.Name,
-                "path": doc.FullName if hasattr(doc, "FullName") else "unsaved",
+            name = com_name(doc)
+            row: dict[str, Any] = {
+                "index": i,
+                "name": name,
+                "path": str(safe_get(doc, "FullName", "") or "") or None,
+                "type": self._v5_type(doc),
+                "is_active": bool(active_name) and name == active_name,
             }
-            # Detect document type
-            try:
-                _ = doc.Part
-                doc_info["type"] = "CATPart"
-            except Exception:
-                try:
-                    _ = doc.Product
-                    doc_info["type"] = "CATProduct"
-                except Exception:
-                    doc_info["type"] = "Other"
-            result.append(doc_info)
+            row.update(self._v5_state(doc))
+            result.append(row)
+        return self._ok(
+            "catia_list_documents",
+            f"{len(result)} document(s) open in CATIA" if result else "No documents open in CATIA",
+            {"platform": "V5", "count": len(result), "documents": result},
+            modified=False,
+        )
 
-        if not result:
-            return "No documents open in CATIA"
-        return json.dumps(result, indent=2, ensure_ascii=False)
-
-    def _list_editors(self) -> str:
+    def _list_editors(self) -> dict[str, Any]:
         app = self.conn.app
         try:
             active = app.ActiveEditor
@@ -553,11 +1154,17 @@ class DocumentTools:
             }
             plm_object = self.plm.plm_object_of(obj) if obj is not None else None
             if plm_object is not None:
-                row.update(self.plm.attributes(plm_object, ("PLM_ExternalID", "revision", "current")))
+                values = self.plm.attributes(plm_object, ("PLM_ExternalID", "revision", "current", "owner"))
+                row["id"] = values.get("PLM_ExternalID")
+                row["revision"] = values.get("revision")
+                row["maturity"] = values.get("current")
+                row["owner"] = values.get("owner")
             try:
-                row["active"] = bool(active is not None and editor == active)
+                is_active = bool(active is not None and editor == active)
             except Exception:
-                pass
+                is_active = False
+            row["is_active"] = is_active
+            row.update(self._editor_state(editor, is_active))
             editors.append(row)
         windows = []
         try:
@@ -565,25 +1172,46 @@ class DocumentTools:
                 windows.append(str(safe_get(window, "Caption", "")))
         except Exception:
             pass
-        if not editors and not windows:
-            return "No editors open in CATIA 3DEXPERIENCE"
-        return json.dumps({"editors": editors, "windows": windows}, indent=2, ensure_ascii=False)
+        warnings = []
+        if any(row["is_modified"] is None for row in editors):
+            warnings.append(
+                "is_modified is null where the state cannot be read: 3DEXPERIENCE exposes no "
+                "documented member for it. Treat those editors as possibly modified."
+            )
+        return self._ok(
+            "catia_list_documents",
+            f"{len(editors)} editor(s), {len(windows)} window(s) open in CATIA 3DEXPERIENCE"
+            if editors or windows
+            else "No editors open in CATIA 3DEXPERIENCE",
+            {
+                "platform": "3DEXPERIENCE",
+                "count": len(editors),
+                "editors": editors,
+                "windows": windows,
+            },
+            modified=False,
+            warnings=warnings,
+        )
 
-    def _get_active_document_info(self) -> str:
+    def _get_active_document_info(self) -> dict[str, Any]:
+        tool = "catia_get_active_document_info"
         if self.conn.is_3dx:
-            return self._active_info_3dx()
+            info = self._active_info_3dx()
+            return self._ok(tool, f"Active {info['type']} '{info['title']}'.", info, modified=False)
         doc = self.conn.active_document
         info: dict[str, Any] = {
+            "platform": "V5",
             "name": doc.Name,
             "path": doc.FullName if hasattr(doc, "FullName") else "unsaved",
         }
+        info.update(self._v5_state(doc))
 
         # Try Part document
         try:
             part = doc.Part
             info["type"] = "CATPart"
             info.update(self._part_summary(part))
-            return json.dumps(info, indent=2, ensure_ascii=False)
+            return self._ok(tool, f"Active CATPart '{info['name']}'.", info, modified=False)
         except Exception:
             pass
 
@@ -604,12 +1232,12 @@ class DocumentTools:
                     "part_number": child.PartNumber,
                 })
             info["components"] = children
-            return json.dumps(info, indent=2, ensure_ascii=False)
+            return self._ok(tool, f"Active CATProduct '{info['name']}'.", info, modified=False)
         except Exception:
             pass
 
-        info["type"] = "Unknown"
-        return json.dumps(info, indent=2, ensure_ascii=False)
+        info["type"] = "CATDrawing" if resolves(doc, "Sheets") else "Unknown"
+        return self._ok(tool, f"Active {info['type']} document '{info['name']}'.", info, modified=False)
 
     def _part_summary(self, part: Any) -> dict[str, Any]:
         info: dict[str, Any] = {"part_name": part.Name}
@@ -647,7 +1275,7 @@ class DocumentTools:
             pass
         return info
 
-    def _active_info_3dx(self) -> str:
+    def _active_info_3dx(self) -> dict[str, Any]:
         obj = self.conn.active_object()
         kind = self.conn.classify(obj)
         info: dict[str, Any] = {
@@ -658,6 +1286,12 @@ class DocumentTools:
         plm_object = self.plm.plm_object_of(obj)
         if plm_object is not None:
             info["plm_attributes"] = self.plm.attributes(plm_object)
+            info["id"] = info["plm_attributes"].get("PLM_ExternalID")
+            info["maturity"] = info["plm_attributes"].get("current")
+        try:
+            info.update(self._editor_state(self.conn.active_editor, True))
+        except Exception:
+            info.update({"is_modified": None, "is_modified_source": None})
         if kind in ("part", "product"):
             try:
                 part = self.conn.get_active_part()
@@ -678,9 +1312,9 @@ class DocumentTools:
                 info["sheets"] = [com_name(s) for s in iter_items(obj.Sheets)]
             except Exception:
                 pass
-        return json.dumps(info, indent=2, ensure_ascii=False)
+        return info
 
-    def _activate_by_plm_id(self, windows: list[Any], plm_id: str) -> str | None:
+    def _activate_by_plm_id(self, windows: list[Any], plm_id: str) -> tuple[str, dict[str, Any]] | None:
         """Bring forward the window whose object has this PLM id. Windows do
         not expose their object's id, so each is activated and read in turn;
         the original window is restored when none matches. Captions keep the
@@ -699,7 +1333,10 @@ class DocumentTools:
                 continue
             if str(target.get("id") or "").lower() == wanted:
                 caption = safe_get(window, "Caption", plm_id)
-                return f"Window '{caption}' activated (PLM id {plm_id}){self._describe_save_target()}."
+                return (
+                    f"Window '{caption}' activated (PLM id {plm_id}){self._describe_save_target(target)}.",
+                    {"window": str(caption), "matched_by": "plm_id", "target": target},
+                )
         if original is not None:
             try:
                 original.Activate()
@@ -708,6 +1345,10 @@ class DocumentTools:
         return None
 
     def _activate_document(self, name: str) -> str:
+        """Activate and return the human-readable message (see _activate_details)."""
+        return self._activate_details(name)[0]
+
+    def _activate_details(self, name: str) -> tuple[str, dict[str, Any]]:
         self.conn.ensure_connected()
         if not self.conn.is_3dx:
             docs = self.conn.documents
@@ -717,7 +1358,10 @@ class DocumentTools:
                 names = ", ".join(com_name(d) for d in iter_items(docs))
                 raise ObjectNotFound(f"No open document named '{name}'. Open: {names or 'none'}.")
             doc.Activate()
-            return f"Document '{doc.Name}' activated."
+            return (
+                f"Document '{doc.Name}' activated.",
+                {"platform": "V5", "document": str(doc.Name), "matched_by": "document_name"},
+            )
         app = self.conn.app
         windows = list(iter_items(app.Windows))
         captions = [str(safe_get(w, "Caption", "")) for w in windows]
@@ -727,6 +1371,7 @@ class DocumentTools:
         if not exact:
             found = self._activate_by_plm_id(windows, name)
             if found is not None:
+                found[1]["platform"] = "3DEXPERIENCE"
                 return found
         matches = exact or [w for w, c in zip(windows, captions) if name.lower() in c.lower()]
         if not matches:
@@ -746,4 +1391,13 @@ class DocumentTools:
         # it (pass the id as target_id): a partial caption match can land on
         # a window the caller did not mean (field report 2026-11-02).
         how = "" if exact else f" (partial match of '{name}': check it is the intended one)"
-        return f"Window '{caption}' activated{how}{self._describe_save_target()}."
+        target = self._save_target()
+        return (
+            f"Window '{caption}' activated{how}{self._describe_save_target(target)}.",
+            {
+                "platform": "3DEXPERIENCE",
+                "window": str(caption),
+                "matched_by": "caption" if exact else "partial_caption",
+                "target": target,
+            },
+        )

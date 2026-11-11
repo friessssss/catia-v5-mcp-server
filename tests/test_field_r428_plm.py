@@ -8,11 +8,12 @@ fallback warns that it cannot be drawn; PLM attribute tools target the root
 writes are verified by read-back; catia_assign_part_number.
 
 The tool classes are driven directly (typed errors surface as exceptions).
+Since 0.4.0 every tool returns a structured operation_result: the text these
+tests check is its `message`, the payload its `data`.
 """
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +90,7 @@ class SiteNewService(NewService):
     """PLMNewService of a site with customized types: the base types are
     refused, the site types create 3D Parts / Physical Products."""
 
-    def __init__(self, app, refuse=("3DPart", "VPMReference"), part_types=("LS_Part",), product_types=("LS_Product",)):
+    def __init__(self, app, refuse=("3DPart", "VPMReference"), part_types=("SITE_Part",), product_types=("SITE_Product",)):
         super().__init__(app)
         self.refuse_types = refuse
         self.part_types = part_types
@@ -130,59 +131,59 @@ def site(**kwargs):
 
 def test_discovery_reads_custom_types_of_open_ui_content_and_skips_kernel_names():
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part", shape_type="LS_Shape")
+    open_3d_part(app, "test part A", "SITE_Part", shape_type="SITE_Shape")
     open_3d_part(app, "plain part", "VPMReference")  # kernel name: not a site type
-    open_product(app, "Rig", "LS_Product")
+    open_product(app, "Rig", "SITE_Product")
     found = PLMSession(connected(app)).discover_types()
-    assert [e["type"] for e in found[PART_KIND]] == ["LS_Part"]
+    assert [e["type"] for e in found[PART_KIND]] == ["SITE_Part"]
     assert found[PART_KIND][0]["source"] == "test part A"
-    assert [e["type"] for e in found[PRODUCT_KIND]] == ["LS_Product"]
-    assert [e["type"] for e in found["shape"]] == ["LS_Shape"]
+    assert [e["type"] for e in found[PRODUCT_KIND]] == ["SITE_Product"]
+    assert [e["type"] for e in found["shape"]] == ["SITE_Shape"]
     assert len(found["sources"]) == 3
 
 
 def test_new_part_uses_the_discovered_type_when_3d_part_was_refused_before():
     persist_refusal("3DPart", REFUSAL)
     app, service = site()
-    open_3d_part(app, "test part A", "LS_Part")
-    text = DocumentTools(connected(app)).execute("catia_new_part", {"name": "Block"})
-    assert service.attempts == ["LS_Part"]  # no dialog for the cached 3DPart
-    assert "Created new LS_Part 'Block'" in text
+    open_3d_part(app, "test part A", "SITE_Part")
+    text = DocumentTools(connected(app)).execute("catia_new_part", {"name": "Block"})["message"]
+    assert service.attempts == ["SITE_Part"]  # no dialog for the cached 3DPart
+    assert "Created new SITE_Part 'Block'" in text
     assert "test part A" in text and "remembered" in text
     assert "cannot be put on a drawing" not in text
-    assert load_working_types() == {PART_KIND: "LS_Part"}
+    assert load_working_types() == {PART_KIND: "SITE_Part"}
 
 
 def test_discovered_type_is_tried_before_3d_part_and_the_refusal_moves_on():
-    app, service = site(refuse=("3DPart", "VPMReference", "LS_Part"))
-    open_3d_part(app, "test part A", "LS_Part")
-    text = DocumentTools(connected(app)).execute("catia_new_part", {})
-    assert service.attempts == ["LS_Part", "3DPart", "3DShape"]
-    assert "Created new 3DShape" in text and "LS_Part" in text
-    assert set(load_persisted_refusals()) == {"LS_Part", "3DPart"}
+    app, service = site(refuse=("3DPart", "VPMReference", "SITE_Part"))
+    open_3d_part(app, "test part A", "SITE_Part")
+    text = DocumentTools(connected(app)).execute("catia_new_part", {})["message"]
+    assert service.attempts == ["SITE_Part", "3DPart", "3DShape"]
+    assert "Created new 3DShape" in text and "SITE_Part" in text
+    assert set(load_persisted_refusals()) == {"SITE_Part", "3DPart"}
     # Next 'auto' call: both refused types are skipped, no dialog at all.
     service.attempts.clear()
-    again = DocumentTools(connected(app)).execute("catia_new_part", {})
+    again = DocumentTools(connected(app)).execute("catia_new_part", {})["message"]
     assert service.attempts == ["3DShape"] and "earlier on this machine" in again
 
 
 def test_working_type_is_persisted_and_used_first_next_time():
     persist_refusal("3DPart", REFUSAL)
     app, _service = site()
-    open_3d_part(app, "test part A", "LS_Part")
+    open_3d_part(app, "test part A", "SITE_Part")
     DocumentTools(connected(app)).execute("catia_new_part", {})
     # A fresh session with nothing open: the remembered type is used at once.
     app2, service2 = site(refuse=("3DPart", "VPMReference"))
-    text = DocumentTools(connected(app2)).execute("catia_new_part", {"name": "Next"})
-    assert service2.attempts == ["LS_Part"]
-    assert "Created new LS_Part 'Next'" in text and "created a part on this machine before" in text
+    text = DocumentTools(connected(app2)).execute("catia_new_part", {"name": "Next"})["message"]
+    assert service2.attempts == ["SITE_Part"]
+    assert "Created new SITE_Part 'Next'" in text and "created a part on this machine before" in text
 
 
 def test_part_type_env_accepts_any_type_name(monkeypatch):
-    monkeypatch.setenv("CATIA_MCP_PART_TYPE", "LS_Part")
+    monkeypatch.setenv("CATIA_MCP_PART_TYPE", "SITE_Part")
     app, service = site()
     DocumentTools(connected(app)).execute("catia_new_part", {})
-    assert service.attempts == ["LS_Part"]
+    assert service.attempts == ["SITE_Part"]
 
 
 def test_invalid_type_names_are_refused_before_asking_catia(monkeypatch):
@@ -204,20 +205,20 @@ def test_explicit_custom_plm_type_is_accepted_and_schema_allows_it():
     plm_type = schema["inputSchema"]["properties"]["plm_type"]
     assert "enum" not in plm_type and plm_type["type"] == "string"
     assert "open any 3D Part they made in the UI" in schema["description"]
-    text = tools.execute("catia_new_part", {"plm_type": "LS_Part"})
-    assert service.attempts == ["LS_Part"] and "Created new LS_Part" in text
-    assert load_working_types()[PART_KIND] == "LS_Part"
+    text = tools.execute("catia_new_part", {"plm_type": "SITE_Part"})["message"]
+    assert service.attempts == ["SITE_Part"] and "Created new SITE_Part" in text
+    assert load_working_types()[PART_KIND] == "SITE_Part"
 
 
 def test_type_that_creates_no_3d_shape_is_typed_and_never_used_for_parts_again():
     persist_refusal("3DPart", REFUSAL)
-    app, service = site(part_types=(), product_types=("LS_Ref",))
-    open_3d_part(app, "test part A", "LS_Ref")  # same type on parts and products
+    app, service = site(part_types=(), product_types=("SITE_Ref",))
+    open_3d_part(app, "test part A", "SITE_Ref")  # same type on parts and products
     with pytest.raises(UnsupportedCapability) as info:
         DocumentTools(connected(app)).execute("catia_new_part", {})
     assert info.value.modified is True and "no 3D Shape" in str(info.value)
-    assert load_not_part_types() == ["LS_Ref"] and PART_KIND not in load_working_types()
-    assert "LS_Ref" not in load_persisted_refusals()  # not a licence refusal
+    assert load_not_part_types() == ["SITE_Ref"] and PART_KIND not in load_working_types()
+    assert "SITE_Ref" not in load_persisted_refusals()  # not a licence refusal
     service.attempts.clear()
     DocumentTools(connected(app)).execute("catia_new_part", {})
     assert service.attempts == ["3DShape"]
@@ -228,7 +229,7 @@ def test_type_that_creates_no_3d_shape_is_typed_and_never_used_for_parts_again()
 
 def test_shape_fallback_warns_that_it_cannot_be_drawn():
     app, service = site()
-    text = DocumentTools(connected(app)).execute("catia_new_part", {"name": "Block"})
+    text = DocumentTools(connected(app)).execute("catia_new_part", {"name": "Block"})["message"]
     assert service.attempts == ["3DPart", "3DShape"]
     assert "Created new 3DShape 'Block'" in text
     assert "cannot be put on a drawing or into an assembly; to draw it" in text
@@ -247,11 +248,11 @@ def test_refused_explicit_3d_part_tells_the_agent_to_open_a_ui_part():
 def test_new_product_uses_the_discovered_product_type():
     persist_refusal("VPMReference", REFUSAL)
     app, service = site()
-    open_product(app, "Rig", "LS_Product")
-    text = DocumentTools(connected(app)).execute("catia_new_product", {"name": "Frame"})
-    assert service.attempts == ["LS_Product"]
-    assert "Physical Product (LS_Product) 'Frame'" in text
-    assert load_working_types() == {PRODUCT_KIND: "LS_Product"}
+    open_product(app, "Rig", "SITE_Product")
+    text = DocumentTools(connected(app)).execute("catia_new_product", {"name": "Frame"})["message"]
+    assert service.attempts == ["SITE_Product"]
+    assert "Physical Product (SITE_Product) 'Frame'" in text
+    assert load_working_types() == {PRODUCT_KIND: "SITE_Product"}
 
 
 def test_new_product_with_everything_refused_is_typed_and_not_retried():
@@ -280,24 +281,24 @@ def test_add_new_part_uses_the_learned_type_and_never_falls_back_to_a_shape():
 
 def test_get_attributes_auto_reads_the_root_3d_part_with_its_part_number():
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part", part_number="1000001")
+    open_3d_part(app, "test part A", "SITE_Part", part_number="1000001")
     tools = PLMTools(connected(app))
-    result = json.loads(tools.execute("catia_get_plm_attributes", {}))
+    result = tools.execute("catia_get_plm_attributes", {})["data"]
     assert result["attributes"]["V_PartNumber"] == "1000001"
     assert result["read_from"] == {
         "level": "3D Part (root reference)",
         "title": "test part A",
-        "type": "LS_Part",
+        "type": "SITE_Part",
     }
-    shape = json.loads(tools.execute("catia_get_plm_attributes", {"target": "shape"}))
+    shape = tools.execute("catia_get_plm_attributes", {"target": "shape"})["data"]
     assert shape["read_from"]["level"] == "3D Shape (representation)"
     assert "V_PartNumber" in shape["unavailable"]
 
 
 def test_get_attributes_without_ein_says_none_is_assigned():
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part")
-    result = json.loads(PLMTools(connected(app)).execute("catia_get_plm_attributes", {"target": "part"}))
+    open_3d_part(app, "test part A", "SITE_Part")
+    result = PLMTools(connected(app)).execute("catia_get_plm_attributes", {"target": "part"})["data"]
     assert "V_PartNumber" in result["unavailable"] and "Enterprise Item Number" in result["note"]
 
 
@@ -307,7 +308,7 @@ def test_part_target_on_a_standalone_shape_is_typed():
     tools = PLMTools(connected(app))
     with pytest.raises(UnsupportedCapability, match="no root 3D Part"):
         tools.execute("catia_get_plm_attributes", {"target": "part"})
-    auto = json.loads(tools.execute("catia_get_plm_attributes", {}))
+    auto = tools.execute("catia_get_plm_attributes", {})["data"]
     assert auto["read_from"]["level"] == "3D Shape (representation)"
     with pytest.raises(InvalidArgument):
         tools.execute("catia_get_plm_attributes", {"target": "everything"})
@@ -318,20 +319,22 @@ def test_part_target_on_a_standalone_shape_is_typed():
 
 def test_set_part_number_is_verified_by_read_back():
     app, _ = site()
-    _, reference, _ = open_3d_part(app, "test part A", "LS_Part")
-    result = json.loads(
-        PLMTools(connected(app)).execute(
-            "catia_set_plm_attributes", {"attributes": {"V_PartNumber": "1000001"}, "target": "part"}
-        )
+    _, reference, _ = open_3d_part(app, "test part A", "SITE_Part")
+    envelope = PLMTools(connected(app)).execute(
+        "catia_set_plm_attributes", {"attributes": {"V_PartNumber": "1000001"}, "target": "part"}
     )
+    result = envelope["data"]
     assert result["applied"] == {"V_PartNumber": "1000001"}
     assert reference.attributes["V_PartNumber"] == "1000001"
     assert result["written_to"]["level"] == "3D Part (root reference)"
+    # The EIN write is only confirmed in the session: the result says so itself.
+    assert envelope["ok"] and envelope["effects"]["modified"] is True
+    assert any("UNVERIFIED" in warning for warning in envelope["warnings"])
 
 
 def test_part_number_silently_unchanged_is_unsupported():
     app, _ = site()
-    _, reference, _ = open_3d_part(app, "test part A", "LS_Part")
+    _, reference, _ = open_3d_part(app, "test part A", "SITE_Part")
     reference.SetAttributeValue = lambda name, value: None  # site ignores the write
     with pytest.raises(UnsupportedCapability, match="Assign Enterprise Item Number") as info:
         PLMTools(connected(app)).execute(
@@ -342,7 +345,7 @@ def test_part_number_silently_unchanged_is_unsupported():
 
 def test_part_number_write_refused_with_other_attributes_applied_reports_modified():
     app, _ = site()
-    _, reference, _ = open_3d_part(app, "test part A", "LS_Part")
+    _, reference, _ = open_3d_part(app, "test part A", "SITE_Part")
     original = reference.SetAttributeValue
 
     def guarded(name, value):
@@ -361,7 +364,7 @@ def test_part_number_write_refused_with_other_attributes_applied_reports_modifie
 
 def test_assign_part_number_with_a_number_writes_and_reads_back():
     app, _ = site()
-    _, _reference, _ = open_3d_part(app, "test part A", "LS_Part")
+    _, _reference, _ = open_3d_part(app, "test part A", "SITE_Part")
     result = PLMTools(connected(app)).execute("catia_assign_part_number", {"part_number": "1000001"})
     assert result["ok"] and result["data"]["part_number"] == "1000001"
     assert result["effects"]["modified"] is True
@@ -370,25 +373,25 @@ def test_assign_part_number_with_a_number_writes_and_reads_back():
 def test_assign_part_number_without_a_number_starts_the_command_and_reads_back(monkeypatch):
     monkeypatch.setattr(plm_tools_module, "_sleep", lambda s: None)
     app, _ = site()
-    _, reference, _ = open_3d_part(app, "test part A", "LS_Part")
+    _, reference, _ = open_3d_part(app, "test part A", "SITE_Part")
     started = []
 
     def start_command(name):
         started.append(name)
         if name != "Assign Enterprise Item Number":
             raise RuntimeError("unknown command")
-        reference.attributes["V_PartNumber"] = "1201267"
+        reference.attributes["V_PartNumber"] = "1000002"
 
     app.StartCommand = start_command
     result = PLMTools(connected(app)).execute("catia_assign_part_number", {})
     assert started == ["Assign Enterprise Item Number"]  # stops at the first accepted
-    assert result["code"] == "OK" and result["data"]["part_number"] == "1201267"
+    assert result["code"] == "OK" and result["data"]["part_number"] == "1000002"
 
 
 def test_assign_part_number_dialog_pending_is_reported(monkeypatch):
     monkeypatch.setattr(plm_tools_module, "_sleep", lambda s: None)
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part")
+    open_3d_part(app, "test part A", "SITE_Part")
     started = []
     app.StartCommand = started.append  # opens a dialog; nothing changes yet
     result = PLMTools(connected(app)).execute("catia_assign_part_number", {"command": "My EIN"})
@@ -399,7 +402,7 @@ def test_assign_part_number_dialog_pending_is_reported(monkeypatch):
 
 def test_assign_part_number_keeps_an_existing_number():
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part", part_number="1000001")
+    open_3d_part(app, "test part A", "SITE_Part", part_number="1000001")
     app.StartCommand = lambda name: pytest.fail("command started")
     result = PLMTools(connected(app)).execute("catia_assign_part_number", {})
     assert result["data"]["part_number"] == "1000001" and result["effects"]["modified"] is False
@@ -426,18 +429,18 @@ def test_new_tool_is_listed_with_annotations():
 def test_auto_part_creation_shows_at_most_two_licence_dialogs_per_call():
     # Three customized part types open, all refused, plus 3DPart: each refusal
     # is a modal dialog, so one call stops after MAX_AUTO_ATTEMPTS failures.
-    refused = ("3DPart", "VPMReference", "LS_A", "LS_B", "LS_C")
+    refused = ("3DPart", "VPMReference", "SITE_A", "SITE_B", "SITE_C")
     app, service = site(refuse=refused)
-    for title, kind in (("a", "LS_A"), ("b", "LS_B"), ("c", "LS_C")):
+    for title, kind in (("a", "SITE_A"), ("b", "SITE_B"), ("c", "SITE_C")):
         open_3d_part(app, title, kind)
-    text = DocumentTools(connected(app)).execute("catia_new_part", {})
-    assert service.attempts == ["LS_A", "LS_B", "3DShape"]
-    assert "Not tried in this call" in text and "LS_C" in text
+    text = DocumentTools(connected(app)).execute("catia_new_part", {})["message"]
+    assert service.attempts == ["SITE_A", "SITE_B", "3DShape"]
+    assert "Not tried in this call" in text and "SITE_C" in text
     assert SHAPE_DRAWING_WARNING in text
     # The next call tries the deferred candidates, never the refused ones.
     service.attempts.clear()
     DocumentTools(connected(app)).execute("catia_new_part", {})
-    assert service.attempts == ["LS_C", "3DPart", "3DShape"]
+    assert service.attempts == ["SITE_C", "3DPart", "3DShape"]
 
 
 def test_skipped_type_with_colon_is_reported_whole():
@@ -445,14 +448,14 @@ def test_skipped_type_with_colon_is_reported_whole():
     persist_refusal("LS:Part", "Description: nope")
     app, service = site(refuse=("3DPart", "VPMReference", "LS:Part"))
     open_3d_part(app, "test part A", "LS:Part")
-    text = DocumentTools(connected(app)).execute("catia_new_part", {})
+    text = DocumentTools(connected(app)).execute("catia_new_part", {})["message"]
     assert service.attempts == ["3DShape"]
     assert "A LS:Part was refused earlier" in text and "plm_type='LS:Part'" in text
 
 
 def test_part_number_refusal_counts_other_written_attributes_even_if_read_back_differs():
     app, _ = site()
-    _, reference, _ = open_3d_part(app, "test part A", "LS_Part")
+    _, reference, _ = open_3d_part(app, "test part A", "SITE_Part")
     original = reference.SetAttributeValue
 
     def guarded(name, value):
@@ -471,6 +474,6 @@ def test_part_number_refusal_counts_other_written_attributes_even_if_read_back_d
 
 def test_assign_same_part_number_reports_no_change():
     app, _ = site()
-    open_3d_part(app, "test part A", "LS_Part", part_number="1000001")
+    open_3d_part(app, "test part A", "SITE_Part", part_number="1000001")
     result = PLMTools(connected(app)).execute("catia_assign_part_number", {"part_number": "1000001"})
     assert result["ok"] and result["effects"]["modified"] is False

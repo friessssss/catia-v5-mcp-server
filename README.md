@@ -19,24 +19,71 @@ undo its mistakes.
 
 ![Repository traffic](traffic/chart.png)
 
+> **0.4.0 status.** 0.4.0 is a large overhaul (runtime, perception, topology
+> tokens, drawing text, assemblies, platform web services). It passes the
+> offline test suite, which runs against COM doubles and an in-memory mock.
+> **None of the 0.4.0 changes has been validated on live 3DEXPERIENCE or V5
+> yet.** The last live-validated state is the 0.3.0 smoke test on
+> 3DEXPERIENCE R428 SP6. The live checklist is
+> [docs/TESTING-3DX.md](docs/TESTING-3DX.md); what is unvalidated is listed
+> per area in the [changelog](CHANGELOG.md).
+
 ## What it does
 
-This MCP server exposes **about 130 tools** that let an AI agent:
+The server registers **198 tools**. By default it lists a core of
+39 (like Fusion's MCP: look, verify, script, find, batch) and keeps
+the rest one call away through `catia_find_tools` and `catia_batch`. An agent
+can:
 
-- **Create and manage documents** — new Part, Product (assembly), open, save, close; on 3DEXPERIENCE: 3D Parts / 3D Shapes / Physical Products in session, saved to the 3DSpace database
-- **3DEXPERIENCE PLM** — search the database, open objects by title/revision, read and write PLM attributes, product tree
-- **2D Sketching** — lines, rectangles, circles, arcs, splines, points, constraints; sketches on origin planes, plane elements or planar faces
-- **Part Design** — Pad, Pocket, Shaft, Groove, Rib, Slot, Fillet, Chamfer, Hole, Shell, Draft, Thickness, Patterns (rectangular/circular/user), Mirror, multiple bodies and boolean operations, rename, activate/deactivate, show/hide, colors
-- **Generative Shape Design (GSD)** — 3D wireframe (points, points on curves, lines, planes, splines, circles), Multi-sections Surface (loft), Sweep, Extrude, Revolve, Fill, Blend, Offset, Join, Split, Trim, Symmetry, Translate, Rotate, Extract, Shape Fillet, ThickSurface/CloseSurface to solids
-- **Assembly** — add or insert components, Fix/Coincidence/Offset/Angle constraints (V5), move/rotate, product tree
-- **Measurement** — distance, inertia, bounding box, per-element measures, parameters
-- **Knowledgeware** — user parameters, formulas, design tables, relations
-- **Export** — STEP, IGES, STL, 3DXML, VRML, screenshots
-- **See the model** — screenshots returned to the agent as images, from 15 view presets (front/back/left/right/top/bottom, isometric and 8 corner isometrics) or any direction
-- **Session** — status of the CATIA session, the user's current selection, undo / redo
-- **Drafting** — Drawing documents, generative views (axis- or face-driven), projection/section/detail views, 3D-driven dimensions, text and tables (experimental, field-contributed)
-- **Diagnostics** — report the platform and CATIA release and probe which automation APIs the installation exposes
-- **Scripting and API discovery** — run Python against the live COM objects (`catia_run_python`, the escape hatch for anything no tool covers), search and read the installation's automation reference (`DSYAutomation.chm` / `V5Automation.chm`), inspect live members and enum values from CATIA's type library, run VBScript inside CATIA
+- **See and verify** — `catia_status` (with session health),
+  `catia_get_model_state` (tree, bodies, volume, update errors and a
+  fingerprint for cheap change detection), screenshots returned as images,
+  `catia_get_ui_state` / `catia_dismiss_dialog` for CATIA dialogs even while
+  CATIA is blocked, verified `catia_undo` / `catia_redo`
+- **Script and discover** — `catia_run_python` against the live COM objects
+  (post-run model diff, saved scripts, optional update and screenshot),
+  the installation's own automation reference (`catia_api_search`,
+  `catia_api_doc`, `catia_inspect_api`), and `catia_guide` for recipes and
+  3DEXPERIENCE pitfalls
+- **Documents and PLM** — new Part / Product, open, save (with a preview of
+  what a 3DEXPERIENCE save would write), close with an explicit
+  save-or-discard choice; database search and open by title, external id or
+  physical id; PLM attributes; product tree
+- **Platform web services** — search items, read attributes, expand
+  structures and build BOMs straight from 3DSpace over HTTPS, without CATIA
+  ([docs/platform.md](docs/platform.md)); read-only by default
+- **Sketch** — a whole sketch in one call (`catia_sketch_draw`: lines,
+  rectangles, circles, arcs, slots, polygons, splines, constraints and
+  dimensions by element id), plus project / intersect / offset / mirror / trim
+- **Part Design** — Pad, Pocket, Shaft, Groove, Rib, Slot, Fillet, Chamfer,
+  Hole, Thread, Shell, Draft, Thickness, patterns, Mirror, bodies, booleans,
+  translate / rotate / copy body, edit a feature parameter, reorder; each
+  feature is checked against the measured volume
+- **Faces and edges by token** — `catia_list_faces` / `catia_list_edges` /
+  `catia_list_vertices` return an opaque token per cell with its geometry
+  (type, size, centroid, normal or axis); a token listed before the solid
+  changed is refused instead of silently naming another face
+- **Generative Shape Design** — wireframe, loft, sweep, extrude, revolve,
+  fill, blend, offset, join, split, trim, transforms, extract, boundary,
+  extrapolate, thick / close surface
+- **Assembly** — component list with positions, move by matrix, remove,
+  insert from the database, V5 constraints, interference check (V5 clash
+  service; bounding-box pre-check on 3DEXPERIENCE)
+- **Measure and parametrize** — distance and angle between references,
+  per-element measures, inertia, bounding box, parameters (single or batch
+  edits with read-back), formulas, design tables
+- **Drawings** — read a whole drawing including text formatting; views,
+  sheets, dimensions, tables, flags, datums, feature control frames;
+  `catia_drawing_edit_text` keeps character formatting and
+  `catia_drawing_format_text` frames or restyles part of a text; PDF export
+  where the installation supports it
+- **Export** — STEP, IGES, STL, 3DXML, VRML on V5 (file export of database
+  content is not available through 3DEXPERIENCE automation)
+
+Results are structured (`ok`, `code`, `message`, `data`,
+`effects.modified`), CATIA calls are queued on one worker, and writes into
+the shared 3DEXPERIENCE database are guarded by owner and maturity. See
+[docs/server-runtime.md](docs/server-runtime.md).
 
 ## Requirements
 
@@ -77,8 +124,8 @@ and the tool results (the `catia_diagnose` tool output is the ideal payload).
 ## CATIA 3DEXPERIENCE (V6)
 
 The server drives CATIA on the 3DEXPERIENCE platform through the same COM
-ProgID (`CATIA.Application`) and the same tools. The platform is detected on
-`catia_connect` (override with `--platform 3dx|v5` or the
+ProgID (`CATIA.Application`) and the same tools. The platform is detected when
+the server attaches (override with `--platform 3dx|v5` or the
 `CATIA_MCP_PLATFORM` environment variable). What changes underneath:
 
 | Concept | CATIA V5 | CATIA 3DEXPERIENCE |
@@ -107,8 +154,28 @@ a standalone 3D Shape); other releases are not yet validated. Run
 `python scripts/live_smoke_test.py` on your machine (it builds and measures
 a throw-away part, saves nothing; add `--plm-type 3DShape` without the 3D
 Part licence) and report the JSON it writes, together with `catia_diagnose`
-output. When a tool reports `UNSUPPORTED_CAPABILITY`, `catia_inspect_api`
+output. That result is for 0.3.0: the 0.4.0 changes have not been run
+against live CATIA yet ([docs/TESTING-3DX.md](docs/TESTING-3DX.md)). When a tool reports `UNSUPPORTED_CAPABILITY`, `catia_inspect_api`
 shows what your release exposes.
+
+## 3DEXPERIENCE platform web services
+
+The `catia_platform_*` tools read the 3DSpace database over HTTPS (search,
+attributes, structure, BOM, representations, configurations) without going
+through CATIA, so they answer while CATIA is busy or closed. They are
+read-only unless `CATIA_MCP_3DX_READONLY=0`. Set up once on the machine that
+runs the service:
+
+```bat
+catia-mcp platform-login --space-url https://<tenant>-<region>-space.example.com/enovia --passport-url https://<tenant>-<region>.iam.example.com --tenant <TENANT> --user jane.doe
+catia-mcp stop
+catia-mcp start
+```
+
+The password is asked for once and kept in the Windows Credential Manager; it
+is never a tool argument and never logged. Settings, behaviour and the live
+checklist: [docs/platform.md](docs/platform.md). **Nothing in this layer has
+been run against a live tenant yet.**
 
 ## Quick Install (Recommended)
 
@@ -319,52 +386,52 @@ Once configured, just talk to your AI agent:
 > "Create a new assembly. Add the bracket from C:/parts/bracket.CATPart and the base from C:/parts/base.CATPart. Fix the base, then create a coincidence constraint between the two."
 
 ### 3DEXPERIENCE
-> "Find the 3D Part titled 'Bracket' in the database, open revision B.1, add a 2 mm fillet on Edge.4, measure its mass, then save it."
+> "Find the 3D Part titled 'Bracket' in the database, open revision B.1, add a 2 mm fillet on the edge I selected, measure its mass, and show me what a save would write."
 
 ## Architecture
 
 ```
 catia-v5-mcp-server/
 ├── catia_mcp/
-│   ├── __init__.py
-│   ├── __main__.py          # python -m catia_mcp entry point
-│   ├── server.py            # MCP Server — tool registration & routing
+│   ├── server.py            # MCP server: registry, toolsets, dispatch, guard, envelopes
+│   ├── com_thread.py        # The single CATIA STA worker and its queue
+│   ├── health.py            # Session health (healthy / blocked / unknown / disconnected)
 │   ├── connection.py        # COM connection + V5 / 3DEXPERIENCE platform layer
-│   ├── plm.py               # 3DEXPERIENCE PLM services (create, open, save, search, attributes)
+│   ├── guard.py             # Write guard (owner, maturity, target_id)
+│   ├── errors.py            # Typed tool failures (the stable error codes)
+│   ├── results.py           # Structured result envelope
+│   ├── model_state.py       # Model state and change fingerprint
+│   ├── topology.py          # Face / edge / vertex tokens
+│   ├── references.py        # Named element and topology resolution
 │   ├── measure.py           # Measurement backend (SPAWorkbench / MeasurableService)
-│   ├── references.py        # Named element and Face.N / Edge.N resolution
-│   ├── automation.py        # COM helpers (out-parameters via SystemService.Evaluate)
+│   ├── drawing_text.py      # Drawing text formatting: snapshot, replay, 1-based ranges
+│   ├── plm.py               # 3DEXPERIENCE PLM services over COM
+│   ├── platform/            # 3DEXPERIENCE web-services client (HTTP, no COM)
+│   ├── mock/                # Offline in-memory session (CATIA_MCP_MOCK=1)
+│   ├── guide.py             # catia_guide topics
+│   ├── scripts_library.py   # Saved catia_run_python scripts
+│   ├── apidocs.py           # Search the installed automation reference (CHM)
 │   ├── introspect.py        # Live type-library reading (members, enums)
-│   ├── errors.py            # Typed tool failures (stable error codes)
-│   ├── results.py           # Structured result envelope (ok / code / effects)
+│   ├── automation.py        # COM helpers (out-parameters via SystemService.Evaluate)
+│   ├── winutil.py           # CATIA windows and dialogs through Win32 (ctypes)
 │   ├── http_transport.py    # Streamable HTTP endpoint (/mcp, /health, token)
 │   ├── service.py           # Background service: install, autostart, status, stop
 │   ├── proxy.py             # stdio <-> HTTP bridge for Claude Desktop
 │   ├── paths.py             # Per-user state dir and log (%LOCALAPPDATA%\catia-mcp)
-│   ├── winutil.py           # CATIA dialog detection without COM
-│   ├── apidocs.py           # Search the installed automation reference (CHM)
-│   └── tools/
-│       ├── __init__.py
-│       ├── document.py      # Documents / editors (10 tools)
-│       ├── plm.py           # 3DEXPERIENCE database + product tree (5 tools)
-│       ├── sketcher.py      # 2D Sketch tools (11 tools)
-│       ├── part_design.py   # 3D Part Design features, bodies, booleans (27 tools)
-│       ├── gsd.py           # Generative Shape Design — wireframe & surfaces (29 tools)
-│       ├── assembly.py      # Assembly/Product tools (10 tools)
-│       ├── measurement.py   # Measurement & analysis (7 tools)
-│       ├── drawing.py       # Drafting: drawings, views, dimensions, text & tables (12 tools)
-│       ├── knowledge.py     # Knowledgeware: parameters, formulas, design tables (5 tools)
-│       ├── diagnostics.py   # Installation diagnostics (1 tool)
-│       ├── introspection.py # API discovery, Python and VBScript scripting
-│       ├── session.py       # Status, selection, undo/redo, API reference search
-│       └── export.py        # Export & view control (4 tools)
+│   └── tools/               # One module per area: session, document, plm, platform,
+│                            # sketcher, part_design, gsd, measurement, knowledge,
+│                            # assembly, drawing, drawing_read, drawing_annotate,
+│                            # export, introspection, diagnostics, meta
 ├── scripts/
-│   ├── install.ps1          # One-shot installer (uv + catia-mcp install)
-│   ├── install.cmd          # Same, runnable from cmd / Explorer
-│   └── live_smoke_test.py   # Live end-to-end test (in-process or via --url)
+│   ├── install.ps1 / .cmd   # One-shot installer (uv + catia-mcp install)
+│   ├── live_smoke_test.py   # Live end-to-end test (in-process or via --url)
+│   ├── probe_drawing_text.py# Live probe of drawing text formatting behaviour
+│   ├── bench_latency.py     # Call latency: single calls vs sketch_draw vs batch
+│   └── probe_3dx.py         # What this 3DEXPERIENCE installation exposes
+├── tests/                   # Offline suite (COM doubles, HTTP fake, mock session)
+├── docs/
 ├── pyproject.toml
-├── requirements.txt
-└── README.md
+└── requirements.txt
 ```
 
 ### How it works
@@ -397,232 +464,211 @@ CATIA V5 Application  |  CATIA 3DEXPERIENCE (native app)
    selection or service, then drives CATIA via COM on one serialized
    STA worker thread
 4. Results (structured JSON, text, images) are returned to the agent; a call
-   that outlives `CATIA_MCP_CALL_TIMEOUT` returns `CATIA_TIMEOUT`, and new
-   calls fail fast with `CATIA_BUSY` while CATIA is stuck on a dialog
+   that outlives `CATIA_MCP_CALL_TIMEOUT` returns `CATIA_TIMEOUT`, a call
+   still queued after `CATIA_MCP_QUEUE_TIMEOUT` is cancelled without ever
+   running, and new calls fail fast with `CATIA_BUSY` while CATIA is stuck
+   on a dialog. Tools that do not need CATIA (UI state, guide, find,
+   platform web services) run on a separate pool and answer meanwhile
 
 ## Tool Reference
 
-Tools work on both platforms unless marked **V5** or **3DX**. Counts per
-section are approximate; `tools/list` is authoritative.
+The server registers **198 tools**. `tools/list` returns one of three sets, chosen with
+`CATIA_MCP_TOOLSET`:
 
-### Session Tools
-| Tool | Description |
-|------|-------------|
-| `catia_status` | Cheap snapshot: connected, platform and release, active document/editor and its kind, in-work object, selection count, windows. Never fails |
-| `catia_get_selection` | What the user has selected in CATIA (names, types), so you can say "fillet the edge I selected" |
-| `catia_undo` | Undo the last CATIA operation(s) (`steps`); not verified, check with a screenshot or a read tool |
-| `catia_redo` | Redo undone operation(s) |
-| `catia_api_search` | Search the installation's own automation reference (`DSYAutomation.chm` / `V5Automation.chm`, decompiled once and cached) |
-| `catia_api_doc` | Read one page of that reference (from a `catia_api_search` hit) |
+| Toolset | Listed | What |
+|---|---|---|
+| `core` (default) | 39 | status, model state, UI state, screenshot, view, Python, guide, API search, undo/redo, selection, document lifecycle, PLM search/open, measurement, drawing read and text, find, batch, `catia_sketch_draw`, platform status/search/item/BOM |
+| `standard` | 129 | core plus sketcher, Part Design, assembly, measurement, knowledgeware, export, PLM and the platform read tools |
+| `full` | 198 | everything, including surfaces (GSD) and the drawing write tools |
 
-### Document Tools (10)
-| Tool | Description |
-|------|-------------|
-| `catia_connect` | Connect to CATIA (platform detected); optional, every tool attaches by itself |
-| `catia_disconnect` | Disconnect from CATIA |
-| `catia_new_part` | New Part (V5 CATPart; 3DX 3D Part, falling back to 3D Shape) |
-| `catia_new_product` | New Product (V5 CATProduct; 3DX Physical Product, licence permitting) |
-| `catia_open_document` | Open a file (**V5**; 3DX only where `Documents.Open` exists) |
-| `catia_save_document` | Save / Save As (V5); save to the 3DSpace database (3DX) |
-| `catia_close_document` | Close active document / editor window |
-| `catia_list_documents` | List open documents (V5) or editors (3DX) |
-| `catia_get_active_document_info` | Detailed info: bodies, features, geosets, PLM attributes |
-| `catia_activate_document` | Bring a document / editor window to the front |
+Every tool is callable by name whatever is listed. `catia_find_tools` searches all of
+them and returns their schemas; `catia_batch` runs several in one call. The names below
+come from the registry (**bold** = in the core set); schemas and descriptions are in
+`tools/list` and `catia_find_tools`. Tools work on both platforms unless their
+description says V5 or 3DEXPERIENCE only.
 
-### 3DEXPERIENCE PLM Tools (5)
-| Tool | Description |
-|------|-------------|
-| `catia_search_database` | **3DX** Search 3DSpace by title or attribute (wildcards) |
-| `catia_open_from_database` | **3DX** Open by title, revision or result index; never guesses between matches |
-| `catia_get_plm_attributes` | **3DX** Read PLM attributes of the active object |
-| `catia_set_plm_attributes` | **3DX** Set PLM attributes (in session until saved) |
-| `catia_get_product_tree` | Product structure tree (V5 products, 3DX occurrences) |
+### Session and verification (7)
 
-### Sketcher Tools (11)
-| Tool | Description |
-|------|-------------|
-| `catia_create_sketch` | Create sketch on XY/YZ/ZX, a plane element, or a planar face |
-| `catia_close_sketch` | Close sketch, return to Part Design |
-| `catia_sketch_line` | Draw a line |
-| `catia_sketch_rectangle` | Draw a rectangle (2 corners) |
-| `catia_sketch_centered_rectangle` | Draw a centered rectangle |
-| `catia_sketch_circle` | Draw a circle |
-| `catia_sketch_arc` | Draw an arc |
-| `catia_sketch_spline` | Draw a spline through points |
-| `catia_sketch_point` | Create a point |
-| `catia_sketch_constraint` | Add dimensional/geometric constraint |
-| `catia_sketch_get_geometry` | List sketch geometry elements |
+Status with session health, one-call model state with a change fingerprint, selection, verified undo/redo, the installation's API reference.
 
-### Part Design Tools (27)
-| Tool | Description |
-|------|-------------|
-| `catia_pad` | Pad (extrusion) |
-| `catia_pocket` | Pocket (cut extrusion) |
-| `catia_shaft` | Shaft (revolution) |
-| `catia_groove` | Groove (revolution cut) |
-| `catia_fillet` | Fillet (edge rounding) |
-| `catia_chamfer` | Chamfer (edge bevel) |
-| `catia_hole` | Hole (simple, counterbored, countersunk) |
-| `catia_rect_pattern` | Rectangular pattern |
-| `catia_circ_pattern` | Circular pattern around a chosen axis and center |
-| `catia_user_pattern` | User pattern: copies placed on the points of a sketch |
-| `catia_mirror` | Mirror about a plane |
-| `catia_shell` | Shell (hollow out) |
-| `catia_draft` | Draft angle |
-| `catia_thickness` | Thickness offset |
-| `catia_list_features` | List features in body |
-| `catia_delete_feature` | Delete a feature by name |
-| `catia_list_edges` | List edges of the final solid as indexed Edge.N names |
-| `catia_list_faces` | List faces of the final solid as indexed Face.N names |
-| `catia_rib` | Rib: sweep a profile along a center curve (adds material) |
-| `catia_slot` | Slot: sweep a profile along a center curve (removes material, verified) |
-| `catia_add_body` | Add a body and make it the active body |
-| `catia_set_active_body` | Choose the body receiving new features |
-| `catia_boolean` | Add / remove / intersect / assemble a body into another |
-| `catia_rename_feature` | Rename a feature, sketch, body or GSD element |
-| `catia_set_feature_active` | Activate or deactivate a feature |
-| `catia_set_visibility` | Show or hide elements |
-| `catia_set_color` | Set element display colors |
+**`catia_status`**, **`catia_get_model_state`**, **`catia_get_selection`**, **`catia_undo`**, **`catia_redo`**, **`catia_api_search`**, **`catia_api_doc`**
 
-### Generative Shape Design Tools (29)
-| Tool | Description |
-|------|-------------|
-| `catia_gsd_create_geoset` | Create a Geometrical Set and make it active |
-| `catia_gsd_set_active_geoset` | Select the target Geometrical Set |
-| `catia_gsd_list_elements` | List geosets, wireframe/surface elements, sketches |
-| `catia_gsd_point` | 3D point at (x, y, z) |
-| `catia_gsd_line` | 3D line between two points |
-| `catia_gsd_plane_offset` | Plane offset from a reference plane |
-| `catia_gsd_plane_3points` | Plane through three points |
-| `catia_gsd_spline` | 3D spline through points |
-| `catia_gsd_circle` | 3D circle on a support plane |
-| `catia_gsd_project` | Project a curve/point onto a support |
-| `catia_gsd_intersection` | Intersection of two elements |
-| `catia_gsd_multi_section_surface` | Multi-sections Surface (loft) through sections + guides |
-| `catia_gsd_sweep` | Swept surface (profile along guide) |
-| `catia_gsd_extrude` | Extruded surface along a direction |
-| `catia_gsd_revolve` | Surface of revolution around an axis |
-| `catia_gsd_fill` | Fill surface from boundary curves |
-| `catia_gsd_blend` | Blend surface between two curves |
-| `catia_gsd_offset_surface` | Offset surface |
-| `catia_gsd_join` | Join curves/surfaces into one element |
-| `catia_gsd_split` | Split an element by a cutter |
-| `catia_gsd_trim` | Mutual trim of two elements |
-| `catia_gsd_symmetry` | Mirror an element about a plane |
-| `catia_gsd_thick_surface` | Surface → solid by thickness (Part Design) |
-| `catia_gsd_close_surface` | Closed surface → solid (Part Design) |
-| `catia_gsd_translate` | Translate an element along a vector |
-| `catia_gsd_rotate` | Rotate an element around an axis |
-| `catia_gsd_point_on_curve` | Point at a fraction of a curve's length |
-| `catia_gsd_extract` | Extract a face/edge (Face.N / Edge.N) or element |
-| `catia_gsd_shape_fillet` | Bi-tangent shape fillet between two surfaces |
+### CATIA windows and dialogs (Win32, no COM) (2)
 
-### Assembly Tools (10)
-| Tool | Description |
-|------|-------------|
-| `catia_add_component` | **V5** Add an existing part/product file to the assembly |
-| `catia_add_new_part` | Create a new part in the assembly (3DX: 3D Part pasted under the root, verified) |
-| `catia_insert_existing_component` | **3DX** Insert a database product/part under the root (verified by child count) |
-| `catia_fix_constraint` | **V5** Fix a component in place |
-| `catia_coincidence_constraint` | **V5** Coincidence constraint |
-| `catia_offset_constraint` | **V5** Offset constraint |
-| `catia_angle_constraint` | **V5** Angle constraint |
-| `catia_move_component` | Move/rotate a component about its own origin |
-| `catia_list_components` | List components with positions |
-| `catia_list_constraints` | List constraints (V5) or engineering connections (3DX) |
+Answers while CATIA is blocked. Only OK (when it is the sole button), Close and Cancel can be pressed.
 
-### Measurement Tools (7)
-| Tool | Description |
-|------|-------------|
-| `catia_measure_distance` | Measure distance between elements |
-| `catia_get_inertia` | Volume, area, mass, center of gravity |
-| `catia_get_bounding_box` | Bounding box from a vertex sweep of the final shape |
-| `catia_get_parameters` | List all parameters |
-| `catia_set_parameter` | Modify a parameter value |
-| `catia_update_part` | Force rebuild |
-| `catia_measure_element` | Volume / area / length / radius / point of one element |
+**`catia_get_ui_state`**, **`catia_dismiss_dialog`**
 
-### Export Tools (4)
-| Tool | Description |
-|------|-------------|
-| `catia_export` | Export to STEP/IGES/STL/3DXML/VRML (**V5**; 3DX only where a document with ExportData exists) |
-| `catia_screenshot` | Capture the 3D view and **return it as an image** to the agent; optional `view` preset, `fit`, `max_size` (downscaling needs the `images` extra / Pillow), `file_path` |
-| `catia_set_view` | Orient the view (Z-up): front, back, left, right, top, bottom, isometric, 8 corner isometrics `iso_<front\|back>_<left\|right>_<top\|bottom>`, or an explicit `sight`/`up` vector |
-| `catia_fit_all` | Fit all in view |
+### View, screenshots, export (4)
 
-### Drafting Tools (12) — experimental
-| Tool | Description |
-|------|-------------|
-| `catia_new_drawing` | Create a Drawing document (CATDrawing) |
-| `catia_drawing_add_view` | Add a generative view of a part or a single body: xy/yz/zx projection, or face-driven (projected on a chosen planar face), with in-plane rotation |
-| `catia_drawing_projection_view` | Right/left/top/bottom/rear projection of an existing view |
-| `catia_drawing_section_view` | Section view or section cut along a polyline profile |
-| `catia_drawing_detail_view` | Circular detail view of a region |
-| `catia_drawing_add_text` | Text annotation in a view (Background View for title blocks) |
-| `catia_drawing_add_table` | Table with optional cell contents (title blocks, revision tables, BOM) |
-| `catia_drawing_generate_dimensions` | Generate associative dimensions from the part's 3D sketch constraints (the only route to dimension generated geometry in V5) |
-| `catia_drawing_list_dimensions` | List a view's dimensions with values and status |
-| `catia_drawing_list_view_geometry` | List a view's manually drawn 2D geometry (generated curves are not exposed by CATIA) |
-| `catia_drawing_add_dimension` | Add a dimension between manually drawn 2D elements |
-| `catia_drawing_list_views` | List sheets and views of the active drawing |
+Screenshots come back as images; the camera is restored afterwards by default.
 
-### Knowledgeware Tools (5)
-| Tool | Description |
-|------|-------------|
-| `catia_create_parameter` | Create or set a user parameter (length, angle, real, integer, string, boolean) |
-| `catia_set_formula` | Create or update a formula driving a parameter |
-| `catia_list_relations` | List formulas, design tables, rules and checks |
-| `catia_delete_relation` | Delete a relation by name |
-| `catia_create_design_table` | Create a design table from a sheet and associate parameters |
+`catia_export`, **`catia_screenshot`**, **`catia_set_view`**, `catia_fit_all`
+
+### Scripting and API discovery (3)
+
+The escape hatch. Script tools are on for stdio and loopback, off on a network bind unless started with `--allow-scripts`.
+
+**`catia_inspect_api`**, **`catia_run_python`**, `catia_run_script`
+
+### Saved scripts (4)
+
+Proven `catia_run_python` snippets kept in the state directory (`<state dir>/scripts`).
+
+**`catia_script_save`**, **`catia_script_list`**, `catia_script_load`, `catia_script_delete`
+
+### Guide (1)
+
+Built-in recipes and 3DEXPERIENCE pitfalls (workflow, out-parameters, saving, write guard, topology, drawing text, dialogs, scripting, units).
+
+**`catia_guide`**
+
+### Find and batch (2)
+
+How the unlisted tools are reached.
+
+**`catia_find_tools`**, **`catia_batch`**
+
+### Documents and editors (10)
+
+`catia_open_document` is V5 only; `catia_close_document` needs `save=true` or `discard_changes=true` unless the document is known clean (V5).
+
+`catia_connect`, `catia_disconnect`, **`catia_new_part`**, **`catia_new_product`**, **`catia_open_document`**, **`catia_save_document`**, **`catia_close_document`**, **`catia_list_documents`**, **`catia_get_active_document_info`**, **`catia_activate_document`**
+
+### 3DEXPERIENCE database over COM (6)
+
+Search, open by title / `plm_external_id` / `physical_id`, attributes, product tree.
+
+**`catia_search_database`**, **`catia_open_from_database`**, `catia_get_plm_attributes`, `catia_set_plm_attributes`, `catia_assign_part_number`, `catia_get_product_tree`
+
+### 3DEXPERIENCE platform web services (HTTP, no CATIA) (10)
+
+Read-only by default. Setup: [docs/platform.md](docs/platform.md).
+
+**`catia_platform_status`**, `catia_platform_login`, **`catia_platform_search`**, **`catia_platform_get_item`**, `catia_platform_expand`, **`catia_platform_bom`**, `catia_platform_list_representations`, `catia_platform_derived_outputs`, `catia_platform_configurations`, `catia_platform_request`
+
+### Sketcher (14)
+
+`catia_sketch_draw` creates, draws, constrains and closes a sketch in one call; elements are addressed by id.
+
+**`catia_sketch_draw`**, `catia_create_sketch`, `catia_open_sketch`, `catia_close_sketch`, `catia_sketch_line`, `catia_sketch_rectangle`, `catia_sketch_centered_rectangle`, `catia_sketch_circle`, `catia_sketch_arc`, `catia_sketch_spline`, `catia_sketch_point`, `catia_sketch_constraint`, `catia_sketch_operation`, `catia_sketch_get_geometry`
+
+### Part Design (36)
+
+Features are judged by measured volume (`FEATURE_NO_EFFECT`, `WRONG_GEOMETRY_EFFECT`); faces and edges are addressed by topology tokens.
+
+`catia_pad`, `catia_pocket`, `catia_shaft`, `catia_groove`, `catia_fillet`, `catia_chamfer`, `catia_hole`, `catia_thread`, `catia_rect_pattern`, `catia_circ_pattern`, `catia_user_pattern`, `catia_mirror`, `catia_shell`, `catia_draft`, `catia_thickness`, `catia_scale_body`, `catia_translate_body`, `catia_rotate_body`, `catia_copy_body`, `catia_delete_feature`, `catia_edit_feature`, `catia_set_in_work_object`, `catia_reorder_feature`, `catia_list_features`, `catia_list_edges`, `catia_list_faces`, `catia_list_vertices`, `catia_rib`, `catia_slot`, `catia_add_body`, `catia_set_active_body`, `catia_boolean`, `catia_rename_feature`, `catia_set_feature_active`, `catia_set_visibility`, `catia_set_color`
+
+### Generative Shape Design (35)
+
+Wireframe and surfaces; elements go to the `GSD_Set` geometrical set unless another is chosen.
+
+`catia_gsd_create_geoset`, `catia_gsd_set_active_geoset`, `catia_gsd_list_elements`, `catia_gsd_point`, `catia_gsd_line`, `catia_gsd_plane_offset`, `catia_gsd_plane_3points`, `catia_gsd_spline`, `catia_gsd_circle`, `catia_gsd_project`, `catia_gsd_intersection`, `catia_gsd_multi_section_surface`, `catia_gsd_sweep`, `catia_gsd_extrude`, `catia_gsd_revolve`, `catia_gsd_fill`, `catia_gsd_blend`, `catia_gsd_offset_surface`, `catia_gsd_join`, `catia_gsd_split`, `catia_gsd_trim`, `catia_gsd_symmetry`, `catia_gsd_thick_surface`, `catia_gsd_close_surface`, `catia_gsd_translate`, `catia_gsd_rotate`, `catia_gsd_point_on_curve`, `catia_gsd_extract`, `catia_gsd_shape_fillet`, `catia_gsd_plane_point_normal`, `catia_gsd_plane_angle`, `catia_gsd_line_point_direction`, `catia_gsd_offset_curve`, `catia_gsd_boundary`, `catia_gsd_extrapolate`
+
+### Measurement and parameters (10)
+
+`catia_measure_distance`, **`catia_measure_between`**, `catia_get_inertia`, **`catia_get_bounding_box`**, `catia_get_parameters`, `catia_set_parameter`, `catia_set_parameters`, `catia_delete_parameter`, `catia_update_part`, **`catia_measure_element`**
+
+### Knowledgeware (5)
+
+`catia_create_parameter`, `catia_set_formula`, `catia_list_relations`, `catia_delete_relation`, `catia_create_design_table`
+
+### Assembly (12)
+
+Constraint tools and `catia_add_component` are V5 only (typed `UNSUPPORTED_CAPABILITY` on 3DEXPERIENCE). `catia_check_interference` is a real clash result on V5 (`data.interference_found` is null when a conflict type is not recognised; see `data.summary.unclassified`) and a labelled bounding-box pre-check elsewhere. `catia_move_component` and `catia_remove_component` need `allow_nested=true` for an instance inside a sub-assembly; the write guard then checks that sub-assembly, and `target_id` may name it or the active root. `catia_insert_existing_component` reports `data.revision_verified` and `data.source_was_already_open`, takes `allow_unverified`, never closes a window it did not open and refuses to insert a product into itself.
+
+`catia_add_component`, `catia_add_new_part`, `catia_insert_existing_component`, `catia_remove_component`, `catia_fix_constraint`, `catia_coincidence_constraint`, `catia_offset_constraint`, `catia_angle_constraint`, `catia_move_component`, `catia_list_components`, `catia_list_constraints`, `catia_check_interference`
+
+### Drawings: read (1)
+
+**`catia_drawing_read`**
+
+### Drawings: views, sheets, dimensions, text, tables (31)
+
+Content edits keep character formatting; text positions are 1-based.
+
+`catia_new_drawing`, `catia_drawing_list_view_geometry`, `catia_drawing_add_dimension`, `catia_drawing_generate_dimensions`, `catia_drawing_list_dimensions`, `catia_drawing_projection_view`, `catia_drawing_section_view`, `catia_drawing_detail_view`, `catia_drawing_list_views`, `catia_drawing_add_view`, `catia_drawing_apply_template`, `catia_drawing_print`, `catia_drawing_add_text`, `catia_drawing_add_table`, `catia_drawing_set_sheet`, `catia_drawing_move_view`, `catia_drawing_move_dimension`, `catia_drawing_delete_dimension`, `catia_drawing_set_dimension_text`, `catia_drawing_set_table_cell`, **`catia_drawing_edit_text`**, **`catia_drawing_format_text`**, `catia_drawing_link_attribute`, `catia_drawing_set_view`, `catia_drawing_update`, `catia_drawing_add_isometric_view`, `catia_drawing_add_sheet`, `catia_drawing_activate_sheet`, `catia_drawing_rename_sheet`, `catia_drawing_delete_sheet`, `catia_drawing_export_pdf`
+
+### Drawings: flags, datums, feature control frames (4)
+
+`catia_drawing_set_dimension_frame`, `catia_drawing_add_flag`, `catia_drawing_add_datum`, `catia_drawing_add_fcf`
 
 ### Diagnostics (1)
-| Tool | Description |
-|------|-------------|
-| `catia_diagnose` | Report platform, CATIA version/release/SP and probe which automation APIs (and on 3DX, PLM services) this installation exposes. Run it first when tools fail with UNSUPPORTED_CAPABILITY, and paste its output in compatibility reports |
 
-### Scripting and API Discovery (3)
-| Tool | Description |
-|------|-------------|
-| `catia_run_python` | Run Python in the server against the live COM objects (`catia`, `part()`, `body()`, `document()`, `editor()`, `product()`, `selection()`, a persistent `session` dict); returns printed output and `result`. The escape hatch for anything no tool covers |
-| `catia_inspect_api` | Read-only: list members, parameters and enum values of a live object (e.g. `part.ShapeFactory`, `editor.GetService("MeasurableService")`) |
-| `catia_run_script` | Run VBScript inside CATIA |
-
-The script tools are on for stdio and loopback, off when the server listens
-on the network unless started with `--allow-scripts`.
+`catia_diagnose`
 
 ## Troubleshooting
 
 ### Structured tool errors and cancellation
 
-Errors returned by the server boundary for all tools set MCP
-`isError=true` and include `structuredContent` with `ok=false`, `code`,
-`message`, `operation_id`, `tool`, `data`, `effects`, `diagnostics`, `warnings`
-and `recovery`. The text content contains the same JSON. Clients should inspect
-`isError` and the error code rather than matching a plain-text error phrase.
-Codes include `INVALID_ARGUMENT`, `NO_ACTIVE_DOCUMENT`, `WRONG_DOCUMENT_TYPE`,
-`OBJECT_NOT_FOUND`, `AMBIGUOUS_TARGET`, `UNSUPPORTED_CAPABILITY`,
-`PERMISSION_DENIED`, `FEATURE_NO_EFFECT`, `SCRIPT_ERROR`, `CATIA_NOT_RUNNING`,
-`CATIA_BUSY`, `CATIA_TIMEOUT` and `COM_ERROR`; `effects.modified=false` means
-the failure was detected before CATIA was touched.
+Every result carries `structuredContent` with `ok`, `code`, `message`,
+`operation_id`, `tool`, `data`, `effects` (`modified` is true, false or
+null for unknown), `diagnostics` (timing), `warnings` and `recovery`.
+Failures set MCP `isError=true`. Clients should read `isError` and `code`,
+not match error text. Arguments a tool does not declare are rejected with
+`INVALID_ARGUMENT`.
 
-An ordinary exception, including `ValueError`, does not block the next call.
-Cancelling a request does not cancel its COM operation: the STA worker finishes
-that operation before running queued calls. Cancellation does not prove rollback.
-See [runtime behavior and recovery](docs/server-runtime.md).
+| Area | Codes |
+|---|---|
+| Request | `INVALID_ARGUMENT`, `UNKNOWN_TOOL`, `PERMISSION_DENIED`, `AMBIGUOUS_TARGET`, `OBJECT_NOT_FOUND` |
+| Session | `CATIA_NOT_RUNNING`, `CATIA_BUSY`, `CATIA_TIMEOUT`, `CALL_CANCELLED_NOT_STARTED`, `SESSION_STATE_UNKNOWN`, `MODAL_DIALOG_BLOCKED`, `TOOL_TIMEOUT` |
+| Documents | `NO_ACTIVE_DOCUMENT`, `WRONG_DOCUMENT_TYPE`, `ACTIVE_DOCUMENT_CHANGED`, `UNSAVED_CHANGES`, `CLOSE_FAILED` |
+| Write guard | `WRITE_PROTECTED`, `TARGET_MISMATCH` |
+| Modelling | `UPDATE_FAILED`, `FEATURE_NO_EFFECT`, `WRONG_GEOMETRY_EFFECT`, `STALE_TOPOLOGY_TOKEN`, `CONSTRAINT_FAILED`, `PARAMETER_DRIVEN`, `VALUE_NOT_APPLIED`, `MEASUREMENT_FAILED`, `ASSOCIATION_FAILED`, `NO_EFFECT`, `UNEXPECTED_EFFECT`, `NO_CHANGE` (ok), `PRECHECK_ONLY` (ok) |
+| Drawings | `SHEET_NOT_EMPTY`, `ATTRIBUTE_EMPTY`, `ATTRIBUTE_WRITE_REFUSED` |
+| Scripts | `SCRIPT_ERROR`, `SCRIPT_TIMEOUT`, `SCRIPT_STORE_ERROR`, `ALREADY_EXISTS`, `INDEX_BUILDING` |
+| Dialogs | `DIALOG_STILL_OPEN`, `INVALID_STATE` |
+| Batch | `BATCH_STEP_FAILED`, `BATCH_PARTIAL` |
+| Platform | `PLATFORM_NOT_CONFIGURED`, `PLATFORM_AUTH_REQUIRED`, `PLATFORM_FORBIDDEN`, `PLATFORM_HTTP_ERROR`, `PLATFORM_TIMEOUT`, `PLATFORM_READONLY`, `PLATFORM_TRUNCATED`, `CONFIRMATION_REQUIRED` |
+| Other | `UNSUPPORTED_CAPABILITY`, `COM_ERROR`, `INTERNAL_ERROR`, `TOOL_ERROR` |
+
+An ordinary exception does not block the next call. Cancelling a request
+does not cancel a COM operation that already started: the worker finishes it
+before taking the next call, and cancellation does not prove rollback. A
+call cancelled while still queued never runs. After a write times out, the
+session is `unknown` (or `blocked` when a dialog is open) and further writes
+are refused until a read succeeds (`catia_run_python` and `catia_disconnect`
+do not count). `SystemExit` / `KeyboardInterrupt` from a script or a tool
+become `SCRIPT_ERROR` / `INTERNAL_ERROR`; the server keeps running. See
+[runtime behavior and recovery](docs/server-runtime.md).
 
 ### `CATIA_NOT_RUNNING`
 CATIA is not started, not logged in (3DEXPERIENCE), or closed during the
 call. Start it and retry; the server reattaches by itself. To let a call
 launch CATIA V5, set `CATIA_MCP_LAUNCH=1`.
 
+### Trying the server without CATIA
+
+`CATIA_MCP_MOCK=1 catia-mcp serve` (any OS) drives an in-memory fake
+3DEXPERIENCE session instead of CATIA: new part, sketch, pad, pocket, model
+state, placeholder screenshots, drawing texts. Every result is labelled
+`MOCK_SESSION`; anything not modelled fails and says so. In mock mode (the
+variable, or a mock Application installed on the connection) `catia_status`,
+`catia_diagnose`, `catia_screenshot` with `mode="window"`,
+`catia_get_ui_state` and `catia_dismiss_dialog` never inspect real CATIA
+windows, and the `catia_platform_*` tools are refused
+(`UNSUPPORTED_CAPABILITY`) instead of reaching the real platform. It
+exercises the server's plumbing and proves nothing about CATIA. Point `CATIA_MCP_HOME` at
+a scratch folder while using it.
+
 ### `CATIA_BUSY` / `CATIA_TIMEOUT`
 CATIA is stuck in an earlier call, almost always on a modal dialog (licence
 refusal, update error, "save changes?"). `CATIA_TIMEOUT` means a call ran
 longer than `CATIA_MCP_CALL_TIMEOUT` (600 s); it may still finish inside
-CATIA, so inspect the model before repeating a write. `CATIA_BUSY` means a
-new call was refused because the worker has been stuck longer than
-`CATIA_MCP_BUSY_GRACE` (30 s). Both messages name the open CATIA dialogs when
-found. Close the dialog in CATIA, then retry; `catia-mcp status` shows the
+CATIA, so inspect the model before repeating a write. `CATIA_BUSY` with
+`data.call_state="not_queued"` means a new call was refused because the
+worker has been stuck longer than `CATIA_MCP_BUSY_GRACE` (30 s);
+`"rejected"` means CATIA refused a read, or a call before the tool ran (both
+`modified=false`); `"interrupted"` means CATIA refused a call partway
+through a write: `modified` is null, the session is latched like a timeout,
+and the model must be re-read before the write is repeated. Both messages name the open CATIA dialogs when
+found. `catia_get_ui_state` lists the open dialogs even while CATIA is
+blocked, and `catia_dismiss_dialog` can press OK (when it is the only
+button), Close or Cancel. Close the dialog, then call `catia_status`: after
+a timed-out write, modifying tools are refused (`SESSION_STATE_UNKNOWN` /
+`MODAL_DIALOG_BLOCKED`) until a read succeeds. A call that waited
+`CATIA_MCP_QUEUE_TIMEOUT` (60 s) in the queue is cancelled and returns
+`CALL_CANCELLED_NOT_STARTED`: it never ran. `catia-mcp status` shows the
 stuck call.
 
 ### The background service is not reachable

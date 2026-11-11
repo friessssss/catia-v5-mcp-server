@@ -15,7 +15,10 @@ from catia_mcp.server import CATIAMCPServer
 
 def test_registered_tools_and_schemas_are_valid():
     server = CATIAMCPServer()
-    assert len(server._tool_router) == 147
+    # The count grows as modules are added; the registry must stay coherent.
+    assert len(server._tool_router) >= 149
+    assert {"catia_find_tools", "catia_batch"} <= set(server._tool_router)
+    assert all(name.startswith("catia_") for name in server._tool_router)
     assert not any(name.startswith("catia_caa") for name in server._tool_router)
     for schema in server._schemas.values():
         Draft202012Validator.check_schema(schema)
@@ -92,11 +95,19 @@ def test_all_calls_com_initialization_and_cleanup_share_one_worker(monkeypatch):
         threads.append(threading.get_ident())
 
     app = SimpleNamespace(Caption="CATIA stub")
+    import catia_mcp.server as server_module
+
     monkeypatch.setattr(connection_module, "HAS_COM", True)
+    # COM is initialised once, by the worker's initializer; connect() must
+    # not initialise it a second time.
+    monkeypatch.setattr(server_module, "init_worker", record)
     monkeypatch.setattr(
         connection_module,
         "pythoncom",
-        SimpleNamespace(CoInitialize=record, CoUninitialize=record),
+        SimpleNamespace(
+            CoInitialize=lambda: pytest.fail("redundant CoInitialize"),
+            CoUninitialize=lambda: pytest.fail("CoUninitialize"),
+        ),
         raising=False,
     )
     monkeypatch.setattr(
@@ -187,7 +198,7 @@ def test_missing_api_keeps_guidance_and_logs_exception(monkeypatch, caplog):
                 for record in caplog.records
             )
             assert json.loads(result.content[0].text) == result.structuredContent
-            assert "\n  " in result.content[0].text
+            assert "\n" not in result.content[0].text  # compact JSON
         finally:
             await server.close()
 
@@ -226,3 +237,29 @@ def test_sdk_handler_preserves_structured_failure(monkeypatch):
             await server.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["import sys\nsys.exit(0)", "exit()", "quit()", "raise SystemExit(3)",
+     "raise KeyboardInterrupt"],
+)
+def test_script_that_exits_the_interpreter_does_not_end_the_server(monkeypatch, code):
+    monkeypatch.setenv("CATIA_MCP_MOCK", "1")
+
+    async def body():
+        server = CATIAMCPServer(allow_scripts=True)
+        try:
+            # Before the fix this raised SystemExit / KeyboardInterrupt out
+            # of asyncio.run instead of returning.
+            result = await server.call_tool("catia_run_python", {"code": code})
+            content = result.structuredContent
+            assert result.isError and content["ok"] is False
+            assert content["code"] in {"SCRIPT_ERROR", "INTERNAL_ERROR"}
+            assert server._busy is None
+            again = await server.call_tool("catia_run_python", {"code": "1 + 1"})
+            assert not again.isError and again.structuredContent["data"]["result"] == 2
+        finally:
+            await server.close()
+
+    asyncio.run(body())

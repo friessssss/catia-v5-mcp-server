@@ -20,6 +20,11 @@ Field-proven on R428 SP6 (field report 2026-11-03/04) and relied on here:
   * title blocks come in two layouts: label ending with ':' and the value in
     the ROW BELOW (newer template), or the value in the NEXT CELL to the
     right (older layout); notes may live in the background view.
+Texts also carry their character formatting as runs (catia_mcp.drawing_text:
+1-based GetParameterOnSubString / GetFontName / GetFontSize, one character
+at a time), so a content edit that wiped a frame or a colour is visible in
+a before / after read. UNVERIFIED on R428: the getters themselves and the
+CatTextProperty member names; a text that cannot be scanned says so.
 Unverified (read defensively, reported as null when unreadable): GetPSText
 prefix/suffix, table x/y following the text convention, rotated views
 (sheet coordinates are not rotation-compensated), the BOM / revision /
@@ -32,6 +37,7 @@ import math
 import re
 from typing import Any
 
+from catia_mcp import drawing_text
 from catia_mcp.automation import call_out_values, iter_items, safe_get
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.drawing_model import (
@@ -59,6 +65,11 @@ SECTIONS = (
 )
 DEFAULT_MAX_ITEMS = 200
 _MAX_ITEMS_LIMIT = 5000
+# Formatting is read one character and one property at a time (a COM round
+# trip each), so it is capped per text and per call.
+DEFAULT_FORMAT_MAX_CHARS = 80
+_FORMAT_MAX_CHARS_LIMIT = 2000
+FORMAT_BUDGET_CHARS = 1500
 
 # Generic title-block labels (normalised: upper case, no trailing ':' / '.').
 _TITLE_LABELS = frozenset({
@@ -201,6 +212,12 @@ class DrawingReadTools:
         self.max_items = DEFAULT_MAX_ITEMS
         self.truncated: list[dict[str, Any]] = []
         self.unreadable: list[str] = []
+        self.include_formatting = True
+        self.include_cell_formatting = False
+        self.format_max_chars = DEFAULT_FORMAT_MAX_CHARS
+        self.format_budget = FORMAT_BUDGET_CHARS
+        self.format_skipped = 0
+        self.format_sources: set[str] = set()
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
         return [
@@ -215,13 +232,39 @@ class DrawingReadTools:
                     "a 'LABEL:' cell or in the next cell, both layouts), revision rows, BOM "
                     "rows, numbered notes (background and main view), and dimensions with "
                     "value, type, frame (basic = rectangle), precision and before/after/"
-                    "upper/lower texts. Use it before checking or editing a drawing instead "
+                    "upper/lower texts. Texts also return anchor, rotation, wrapping width, "
+                    "leader count and their character FORMATTING as runs ({start (1-based), "
+                    "length, text, properties: bold / italic / underline / frame / color / "
+                    "font...}), so formatting lost by a content edit shows up when reading "
+                    "before and after; texts longer than format_max_chars are scanned up to "
+                    "that length and at most "
+                    f"{FORMAT_BUDGET_CHARS} characters are scanned per call (say so in "
+                    "'format'). include_cell_formatting adds the same for table cells. "
+                    "Use it before checking or editing a drawing instead "
                     "of scripting the reads. Reads the active sheet unless 'sheet' is given; "
                     "'view' limits views/texts/tables/dimensions/annotations to one view."
                 ),
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
+                        "include_formatting": {
+                            "type": "boolean",
+                            "description": "Return the formatting runs of texts (default true).",
+                        },
+                        "include_cell_formatting": {
+                            "type": "boolean",
+                            "description": "Also return the formatting runs of non-empty table cells (default false).",
+                        },
+                        "format_max_chars": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": _FORMAT_MAX_CHARS_LIMIT,
+                            "description": (
+                                f"Characters scanned per text for formatting (default "
+                                f"{DEFAULT_FORMAT_MAX_CHARS})."
+                            ),
+                        },
                         "sections": {
                             "type": "array",
                             "items": {"type": "string", "enum": list(SECTIONS)},
@@ -243,7 +286,13 @@ class DrawingReadTools:
                         },
                     },
                 },
-                "annotations": {"readOnlyHint": True, "openWorldHint": False},
+                "annotations": {
+                    "title": "Read drawing content",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
             }
         ]
 
@@ -282,6 +331,48 @@ class DrawingReadTools:
             raise InvalidArgument(f"'max_items' must be between 1 and {_MAX_ITEMS_LIMIT}.")
         return value
 
+    @staticmethod
+    def _format_max_chars(args: dict[str, Any]) -> int:
+        raw = args.get("format_max_chars")
+        if raw is None:
+            return DEFAULT_FORMAT_MAX_CHARS
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise InvalidArgument(f"'format_max_chars' must be an integer, got {raw!r}.")
+        if raw < 1 or raw > _FORMAT_MAX_CHARS_LIMIT:
+            raise InvalidArgument(f"'format_max_chars' must be between 1 and {_FORMAT_MAX_CHARS_LIMIT}.")
+        return raw
+
+    def text_format(self, text_obj: Any, content: str | None, reader: Any = None) -> dict[str, Any] | None:
+        """Formatting runs of a text or cell, within the per-text cap and the
+        per-call budget. Read-only; never raises."""
+        if not content:
+            return None
+        if self.format_budget <= 0:
+            self.format_skipped += 1
+            return {
+                "scanned": 0,
+                "skipped": (
+                    f"the {FORMAT_BUDGET_CHARS}-character formatting budget of this call was used "
+                    "up: read one view (view=...) to see this text's formatting"
+                ),
+            }
+        limit = min(self.format_max_chars, self.format_budget)
+        try:
+            # With a named table only the properties a reader can name are
+            # scanned (bold ... colour, font): half the COM round trips.
+            table = drawing_text.property_table(text_obj)
+            keys = list(drawing_text.FORMAT_KEYS) if table.named else None
+            fmt = drawing_text.snapshot_format(
+                text_obj, max_chars=limit, reader=reader, read_only=True, table=table, keys=keys
+            )
+        except Exception as error:  # noqa: BLE001 - guarded COM read
+            return {"scanned": 0, "skipped": f"unreadable: {error}"}
+        if not fmt.keys:
+            return {"scanned": 0, "skipped": "no formatting getters on this text", "unsupported": fmt.missing}
+        self.format_budget -= fmt.scanned
+        self.format_sources.add(fmt.table.source)
+        return fmt.to_dict()
+
     def note_truncation(self, what: str, where: str, capped: _Capped) -> None:
         if capped.unreadable:
             self.unreadable.append(f"{what} of view '{where}'")
@@ -299,7 +390,7 @@ class DrawingReadTools:
         x, y = _num(text, "x"), _num(text, "y")
         sx, sy = view.to_sheet(x, y)
         frame_code = _int(text, "FrameType")
-        return {
+        row = {
             "index": index,
             "name": name,
             "text": content,
@@ -311,6 +402,18 @@ class DrawingReadTools:
             "frame_code": frame_code,
             "kind": _text_kind(name, content, frame_code),
         }
+        # V5 DrawingText members, unverified on R428: null when unreadable.
+        # Angle is assumed to be in radians like DrawingView.Angle.
+        anchor = _int(text, "AnchorPosition")
+        angle = _num(text, "Angle", 6)
+        row["anchor"] = None if anchor is None else drawing_text.anchor_name(text, anchor)
+        row["anchor_code"] = anchor
+        row["angle_deg"] = None if angle is None else round(math.degrees(angle), 4)
+        row["wrapping_width"] = _num(text, "WrappingWidth")
+        row["leaders"] = _int(safe_get(text, "Leaders"), "Count")
+        if self.include_formatting:
+            row["format"] = self.text_format(text, content)
+        return row
 
     def table_row(self, view: _View, index: int, table: Any) -> dict[str, Any]:
         rows, cols = _int(table, "NumberOfRows"), _int(table, "NumberOfColumns")
@@ -331,11 +434,27 @@ class DrawingReadTools:
                     except Exception:  # noqa: BLE001 - guarded COM read
                         row.append(None)
                 cells.append(row)
+        cell_formats: list[dict[str, Any]] | None = None
+        if self.include_cell_formatting:
+            cell_formats = []
+            for r, row in enumerate(cells, start=1):
+                for c, value in enumerate(row, start=1):
+                    if not value:
+                        continue
+                    try:
+                        cell = table.GetCellObject(r, c)
+                    except Exception as error:  # noqa: BLE001 - guarded COM read
+                        cell_formats.append({"row": r, "column": c, "format": {"scanned": 0, "skipped": f"unreadable: {error}"}})
+                        continue
+                    cell_formats.append({
+                        "row": r, "column": c,
+                        "format": self.text_format(cell, value, reader=lambda value=value: value),
+                    })
         # UNVERIFIED: table x/y assumed to follow the text convention
         # (view units from the axis origin).
         x, y = _num(table, "x"), _num(table, "y")
         sx, sy = view.to_sheet(x, y)
-        return {
+        out = {
             "index": index,
             "name": str(safe_get(table, "Name", f"<table {index}>")),
             "rows": rows,
@@ -347,6 +466,9 @@ class DrawingReadTools:
             "kind": _table_kind(cells),
             "cells": cells,
         }
+        if cell_formats is not None:
+            out["cell_formats"] = cell_formats
+        return out
 
     def dimension_row(self, index: int, dim: Any) -> dict[str, Any]:
         if dim is None:
@@ -400,6 +522,12 @@ class DrawingReadTools:
     def read(self, args: dict[str, Any]) -> dict[str, Any]:
         sections = self._sections(args)
         self.max_items = self._max_items(args)
+        self.format_max_chars = self._format_max_chars(args)
+        self.include_formatting = args.get("include_formatting", True) is not False
+        self.include_cell_formatting = args.get("include_cell_formatting") is True
+        self.format_budget = FORMAT_BUDGET_CHARS
+        self.format_skipped = 0
+        self.format_sources = set()
         self.truncated = []
         self.unreadable = []
         warnings: list[str] = []
@@ -460,6 +588,17 @@ class DrawingReadTools:
             warnings.append(
                 f"{len(self.truncated)} collection(s) were cut at max_items={self.max_items}; "
                 "see data.truncated."
+            )
+        if self.format_skipped:
+            warnings.append(
+                f"Formatting of {self.format_skipped} text(s) was not read: the "
+                f"{FORMAT_BUDGET_CHARS}-character budget of one call was used up. Read one view "
+                "at a time to see it."
+            )
+        if drawing_text.SOURCE_SCAN in self.format_sources:
+            warnings.append(
+                "CatTextProperty could not be read from the type library: formatting runs list "
+                "raw 'param_N' property ids instead of names."
             )
         title = data["drawing"].get("title") or "drawing"
         return operation_result(

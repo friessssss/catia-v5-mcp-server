@@ -1,4 +1,4 @@
-"""Structured failures without changing server-wide session availability."""
+"""The one result envelope every tool call returns (structuredContent)."""
 
 from __future__ import annotations
 
@@ -17,13 +17,17 @@ def operation_result(
     operation_id: str | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
     warnings: list[str] | None = None,
+    next_actions: list[str] | None = None,
 ) -> dict[str, Any]:
+    """`operation_id` is normally left out: the server mints it when the
+    call starts and stamps it (with timing) on the way out."""
     if modified is None:
-        next_actions = ["Inspect the CATIA model before retrying; model changes were not verified"]
+        actions = ["Inspect the CATIA model before retrying; model changes were not verified"]
     elif not ok and modified:
-        next_actions = ["Inspect partial model changes; recovery is manual"]
+        actions = ["Inspect partial model changes; recovery is manual"]
     else:
-        next_actions = []
+        actions = []
+    actions.extend(next_actions or [])
     return {
         "ok": ok,
         "code": code,
@@ -37,6 +41,10 @@ def operation_result(
         "recovery": {
             "rollback_supported": False,
             "automatic_retry_allowed": False,
-            "next_actions": next_actions,
+            "next_actions": actions,
         },
     }
+
+
+def is_envelope(value: Any) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("ok"), bool) and "code" in value

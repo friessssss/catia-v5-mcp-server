@@ -21,10 +21,10 @@ class Coll:
         self.items = list(items or [])
 
     @property
-    def Count(self) -> int:  # noqa: N802 - COM naming
+    def Count(self) -> int:
         return len(self.items)
 
-    def Item(self, key: Any) -> Any:  # noqa: N802
+    def Item(self, key: Any) -> Any:
         if isinstance(key, int):
             if key < 1 or key > len(self.items):
                 raise IndexError(key)
@@ -45,12 +45,12 @@ class PLMObject:
         self.attributes = dict(attributes)
         self.Name = attributes.get("PLM_ExternalID", "obj")
 
-    def GetAttributeValue(self, name: str) -> Any:  # noqa: N802
+    def GetAttributeValue(self, name: str) -> Any:
         if name not in self.attributes:
             raise KeyError(name)
         return self.attributes[name]
 
-    def SetAttributeValue(self, name: str, value: Any) -> None:  # noqa: N802
+    def SetAttributeValue(self, name: str, value: Any) -> None:
         self.attributes[name] = value
 
 
@@ -58,7 +58,7 @@ class SystemService:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, list[Any]]] = []
 
-    def Evaluate(self, code: str, language: int, function: str, params: list[Any]) -> Any:  # noqa: N802
+    def Evaluate(self, code: str, language: int, function: str, params: list[Any]) -> Any:
         method = re.search(r"o\.([A-Za-z_]\w*)", code)
         self.calls.append((function, method.group(1) if method else "", list(params)))
         target, *args = params
@@ -79,20 +79,20 @@ class Selection:
         self.clipboard: list[Any] | None = None
         self.on_paste = None
 
-    def Clear(self) -> None:  # noqa: N802
+    def Clear(self) -> None:
         self.items = []
 
-    def Add(self, obj: Any) -> None:  # noqa: N802
+    def Add(self, obj: Any) -> None:
         self.items.append(obj)
 
     @property
-    def Count(self) -> int:  # noqa: N802
+    def Count(self) -> int:
         return len(self.items)
 
-    def Item(self, index: int) -> Any:  # noqa: N802
+    def Item(self, index: int) -> Any:
         return self.items[index - 1]
 
-    def Search(self, query: str) -> None:  # noqa: N802
+    def Search(self, query: str) -> None:
         """'Topology.<Kind>,sel' replaces the selection with the cells listed
         in each selected object's `topology` mapping."""
         match = re.match(r"^Topology\.(\w+),sel$", query)
@@ -102,10 +102,10 @@ class Selection:
         for root in roots:
             self.items.extend(getattr(root, "topology", {}).get(match.group(1), []))
 
-    def Copy(self) -> None:  # noqa: N802
+    def Copy(self) -> None:
         Selection.shared_clipboard = list(self.items)
 
-    def Paste(self) -> None:  # noqa: N802
+    def Paste(self) -> None:
         if self.on_paste:
             self.on_paste(self.items, Selection.shared_clipboard)
 
@@ -121,11 +121,11 @@ class Window:
         self.closed = False
         self.ActiveViewer = SimpleNamespace(Reframe=lambda: None)
 
-    def Activate(self) -> None:  # noqa: N802
+    def Activate(self) -> None:
         self.app.ActiveEditor = self.editor
         self.app.ActiveWindow = self
 
-    def Close(self) -> None:  # noqa: N802
+    def Close(self) -> None:
         self.closed = True
 
 
@@ -135,7 +135,7 @@ class Editor:
         self.Selection = Selection()
         self.services = services or {}
 
-    def GetService(self, name: str) -> Any:  # noqa: N802
+    def GetService(self, name: str) -> Any:
         if name not in self.services:
             raise RuntimeError(f"service {name} unavailable")
         return self.services[name]
@@ -148,7 +148,7 @@ class VolumeService:
     def __init__(self, volume_mm3: float) -> None:
         self.volume_mm3 = volume_mm3
 
-    def GetMeasurable(self, target: Any, code: int) -> Any:  # noqa: N802
+    def GetMeasurable(self, target: Any, code: int) -> Any:
         return SimpleNamespace(GetVolume=lambda: self.volume_mm3 / 1e9)
 
 
@@ -164,7 +164,7 @@ class Hole:
         self.ThreadingMode = 0
         self.reverse_calls = 0
 
-    def Reverse(self) -> None:  # noqa: N802
+    def Reverse(self) -> None:
         self.reverse_calls += 1
 
     @property
@@ -201,7 +201,7 @@ class App3DX:
         self.ActiveWindow = None
         self.session_services: dict[str, Any] = {}
 
-    def GetSessionService(self, name: str) -> Any:  # noqa: N802
+    def GetSessionService(self, name: str) -> Any:
         if name not in self.session_services:
             raise RuntimeError(f"no session service {name}")
         return self.session_services[name]
@@ -223,7 +223,7 @@ class NewService:
         self.refuse = refuse
         self.created: list[str] = []
 
-    def _out_PLMCreate(self, plm_type: str) -> Any:  # noqa: N802
+    def _out_PLMCreate(self, plm_type: str) -> Any:
         if plm_type in self.refuse:
             raise RuntimeError("Operation not authorized")
         self.created.append(plm_type)
@@ -250,7 +250,7 @@ class SearchService:
         )
         self.searched = 0
 
-    def Search(self) -> None:  # noqa: N802
+    def Search(self) -> None:
         self.searched += 1
 
 
@@ -260,6 +260,6 @@ class OpenService:
         self.make_object = make_object
         self.opened: list[Any] = []
 
-    def _out_PLMOpen(self, entity: Any) -> Any:  # noqa: N802
+    def _out_PLMOpen(self, entity: Any) -> Any:
         self.opened.append(entity)
         return self.app.open_editor(self.make_object(entity), f"{entity.attributes['V_Name']} window")

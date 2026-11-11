@@ -18,7 +18,7 @@ Recipes (field-documented for 3DEXPERIENCE automation):
 PLMCreate and PLMOpen return the editor through an out-parameter, so they
 run through the SystemService.Evaluate detour (automation.call_out_object).
 
-Field evidence (R428 SP6, smoke_report_before_fixes.json): a site without the
+Field evidence (R428 SP6, first live smoke run): a site without the
 3D Part role answers PLMCreate "3DPart" with a CATScript error whose source is
 "CATIAPLMNewService" and description "The method PLMCreate failed". That is
 CATIA refusing the call, not the Evaluate detour failing, so retrying through
@@ -37,8 +37,10 @@ scripts/probe_3dx.py collects the live evidence.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from catia_mcp.automation import (
@@ -395,6 +397,121 @@ def default_part_type() -> str | None:
             f"{DEFAULT_PLM_TYPE_ENV}={raw!r} is not a part type; use '3DPart' or '3DShape'."
         )
     return kind
+
+
+# Attribute holding the 3DSpace physical id (32 hex characters; the id the
+# platform web services return as `physicalid` / `id`). UNVALIDATED LIVE:
+# whether PLMEntity.GetAttributeValue answers it and whether DatabaseSearch
+# accepts it as an easy criterion on R428. Every use is feature-detected.
+PHYSICAL_ID_ATTRIBUTE = "physicalid"
+_PHYSICAL_ID = re.compile(r"^[0-9A-Fa-f]{32}$")
+
+# Normalized keys of a PLM object summary -> the PLM attribute behind each.
+SUMMARY_ATTRIBUTES = (
+    ("title", "V_Name"),
+    ("name", "PLM_ExternalID"),
+    ("revision", "revision"),
+    ("maturity", "current"),
+    ("owner", "owner"),
+    ("modified", "modified"),
+    ("part_number", "V_PartNumber"),
+    ("physical_id", PHYSICAL_ID_ATTRIBUTE),
+)
+
+# Nodes one tree walk visits at most (each costs at least one COM call).
+TREE_SCAN_CAP = 2000
+
+
+def normalize_physical_id(value: Any) -> str:
+    """A physical id as upper-case 32 hex characters, or InvalidArgument."""
+    text = str(value or "").strip()
+    if not _PHYSICAL_ID.match(text):
+        raise InvalidArgument(
+            f"physical_id must be 32 hexadecimal characters (got {value!r}); it is the "
+            "'physicalid' / 'id' the platform search returns."
+        )
+    return text.upper()
+
+
+@dataclass
+class TreeNode:
+    """One node of a product-structure walk (pre-order `index`, 1-based `depth`)."""
+
+    obj: Any
+    depth: int
+    parent: TreeNode | None
+    index: int
+    children: list[Any] = field(default_factory=list)
+    depth_truncated: bool = False
+    cache: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def child_count(self) -> int:
+        return len(self.children)
+
+    def ancestors(self) -> list[TreeNode]:
+        """Root-most ancestor first, this node excluded."""
+        chain: list[TreeNode] = []
+        node = self.parent
+        while node is not None:
+            chain.append(node)
+            node = node.parent
+        chain.reverse()
+        return chain
+
+
+def walk_tree(
+    root: Any,
+    children_of: Callable[[Any], list[Any]],
+    *,
+    max_depth: int,
+    offset: int = 0,
+    limit: int = 200,
+    scan_cap: int = TREE_SCAN_CAP,
+) -> tuple[list[TreeNode], dict[str, Any]]:
+    """Pre-order walk below `root`, returning the nodes in the window
+    [offset, offset + limit) and paging statistics.
+
+    Children are listed once per visited node; nothing else is read, so the
+    caller decides which attributes the window rows cost. `total` is None
+    when the walk stopped at `scan_cap` nodes."""
+    window: list[TreeNode] = []
+    index = 0
+    complete = True
+    depth_truncated = False
+    stack: list[tuple[Any, int, TreeNode | None]] = [
+        (child, 1, None) for child in reversed(children_of(root))
+    ]
+    while stack:
+        if index >= scan_cap:
+            complete = False
+            break
+        obj, depth, parent = stack.pop()
+        node = TreeNode(obj=obj, depth=depth, parent=parent, index=index, children=children_of(obj))
+        if node.children:
+            if depth < max_depth:
+                stack.extend((child, depth + 1, node) for child in reversed(node.children))
+            else:
+                node.depth_truncated = True
+                depth_truncated = True
+        if offset <= index < offset + limit:
+            window.append(node)
+        index += 1
+    end = offset + len(window)
+    has_more = (index > end) or not complete
+    stats = {
+        "offset": offset,
+        "limit": limit,
+        "returned": len(window),
+        "total": index if complete else None,
+        "scanned": index,
+        "has_more": has_more,
+        "next_offset": end if has_more and window else None,
+        "max_depth": max_depth,
+        "depth_truncated": depth_truncated,
+        "scan_cap_reached": not complete,
+    }
+    return window, stats
 
 
 class PLMCreateRefused(UnsupportedCapability):
@@ -962,6 +1079,241 @@ class PLMSession:
             )
         return entities[0]
 
+    def search_with_revision(
+        self, value: str, base_type: str, attribute: str, revision: str | None
+    ) -> tuple[list[Any], bool]:
+        """(entities, revision criterion applied). The 'revision' search
+        criterion is UNVALIDATED LIVE: when the search with it fails or
+        returns nothing, the search is repeated without it and the caller
+        selects the revision from the read-back attribute (filter_revision),
+        which is the only thing that proves a revision either way."""
+        if not revision:
+            return self.search(value, base_type, attribute), False
+        try:
+            entities = self.search(value, base_type, attribute, {"revision": revision})
+        except CATIAToolError:
+            raise
+        except Exception:
+            entities = []
+        if entities:
+            return entities, True
+        return self.search(value, base_type, attribute), False
+
+    def revision_matches(self, entity: Any, revision: str) -> bool | None:
+        """Whether the entity's read-back revision equals `revision`
+        (case-insensitive); None when the revision cannot be read."""
+        read_back = self.attribute(entity, "revision")
+        if read_back is None:
+            return None
+        return str(read_back).strip().lower() == str(revision).strip().lower()
+
+    def filter_revision(
+        self, entities: list[Any], revision: str, description: str, *, criterion_applied: bool
+    ) -> list[Any]:
+        """Entities of the requested revision. One whose revision reads back
+        differently is dropped; one whose revision cannot be read is kept
+        only when the search itself was restricted to that revision (the
+        callers then report revision_verified=false). When results exist
+        but none survives, the failure names the revisions that were found."""
+        kept = []
+        for entity in entities:
+            matches = self.revision_matches(entity, revision)
+            if matches or (matches is None and criterion_applied):
+                kept.append(entity)
+        if entities and not kept:
+            found = sorted({str(self.attribute(e, "revision") or "unreadable") for e in entities})
+            raise ObjectNotFound(
+                f"No {description}: the search returned {len(entities)} object(s) of "
+                f"revision(s) {', '.join(found)}, none of which is confirmed as revision "
+                f"{revision}. Nothing was opened or inserted. Pass one of those revisions, "
+                "or use catia_search_database to list them."
+            )
+        return kept
+
+    def find_by_external_id(
+        self, external_id: str, base_type: str = "VPMReference", revision: str | None = None
+    ) -> list[Any]:
+        """Objects whose PLM_ExternalID is exactly `external_id` (one per
+        revision). A wildcard would make the lookup non-deterministic, so it
+        is refused; results whose read-back id differs are dropped. `revision`
+        only narrows the search: resolve_entity verifies it by read-back."""
+        return self._external_id_search(external_id, base_type, revision)[0]
+
+    def _external_id_search(
+        self, external_id: str, base_type: str, revision: str | None
+    ) -> tuple[list[Any], bool]:
+        """(objects with exactly that PLM_ExternalID, revision criterion applied)."""
+        wanted = str(external_id or "").strip()
+        if not wanted or "*" in wanted or "?" in wanted:
+            raise InvalidArgument(
+                f"plm_external_id must be an exact PLM_ExternalID without wildcards (got {external_id!r})."
+            )
+        entities, applied = self.search_with_revision(wanted, base_type, "PLM_ExternalID", revision)
+        exact = []
+        for entity in entities:
+            read_back = self.attribute(entity, "PLM_ExternalID")
+            if read_back is None or str(read_back).strip().lower() == wanted.lower():
+                exact.append(entity)
+        return exact, applied
+
+    def find_by_physical_id(self, physical_id: str, base_type: str = "VPMReference") -> tuple[Any, bool]:
+        """(entity, verified) for a 3DSpace physical id.
+
+        UNVALIDATED LIVE: DatabaseSearch.AddEasyCriteria("physicalid", id) is
+        not field-proven on R428. The acceptance rule is exactly:
+
+        * verified=True: one entity whose read-back physical id matches;
+        * verified=False: the search returned exactly one entity whose
+          physical id cannot be read back AND a control search for a
+          different physical id returned nothing, which shows that the
+          criterion filters (a search that ignores it, or still carries the
+          criteria of an earlier search, answers the control search too).
+
+        Anything else is a typed failure. The unverified case is therefore
+        a filtered search result, not a read-back identity: callers report
+        it (physical_id_verified=false) and the insert tool refuses it
+        unless explicitly allowed."""
+        wanted = normalize_physical_id(physical_id)
+        entities = self._physical_id_search(wanted, base_type)
+        matching = []
+        unreadable = []
+        for entity in entities:
+            read_back = self.attribute(entity, PHYSICAL_ID_ATTRIBUTE)
+            if read_back is None:
+                unreadable.append(entity)
+            elif str(read_back).strip().upper() == wanted:
+                matching.append(entity)
+        if len(matching) == 1:
+            return matching[0], True
+        if len(matching) > 1:
+            raise AmbiguousTarget(
+                f"{len(matching)} objects of type {base_type} answer physical id {wanted}; "
+                "nothing was opened. Pass plm_external_id and revision instead."
+            )
+        if len(unreadable) == 1 and len(entities) == 1:
+            control = wanted[:-1] + ("0" if wanted[-1] != "0" else "1")
+            if self._physical_id_search(control, base_type):
+                raise UnsupportedCapability(
+                    f"The session search for physical id {wanted} returned one object whose "
+                    "physical id cannot be read back, and a control search for a different "
+                    "physical id returned results too: this session's search does not "
+                    "filter by physical id (or still carries the criteria of an earlier "
+                    "search), so the match cannot be trusted. Nothing was opened. Pass "
+                    "plm_external_id and revision instead.",
+                    modified=False,
+                )
+            return unreadable[0], False
+        if not entities:
+            raise ObjectNotFound(
+                f"No {base_type} with physical id {wanted} was found through the CATIA "
+                "session search. Check the 'type' (e.g. 'Drawing', '3DShape'), your "
+                "collaborative space access, or pass plm_external_id and revision instead."
+            )
+        if not unreadable:
+            raise ObjectNotFound(
+                f"The search for physical id {wanted} returned {len(entities)} object(s), "
+                "none of which reads back that physical id; nothing was opened. Pass "
+                "plm_external_id and revision instead."
+            )
+        raise AmbiguousTarget(
+            f"The search for physical id {wanted} returned {len(entities)} objects, "
+            f"{len(unreadable)} of them without a readable physical id, so the match "
+            "cannot be confirmed; nothing was opened. Pass plm_external_id and revision "
+            "instead."
+        )
+
+    def _physical_id_search(self, wanted: str, base_type: str) -> list[Any]:
+        try:
+            return self.search(wanted, base_type, PHYSICAL_ID_ATTRIBUTE)
+        except CATIAToolError:
+            raise
+        except Exception as error:
+            raise UnsupportedCapability(
+                f"This CATIA session does not search the database by physical id "
+                f"(DatabaseSearch criterion '{PHYSICAL_ID_ATTRIBUTE}' failed: {error}). Open "
+                "the object by its name instead: pass plm_external_id (the 'name' of the "
+                "platform search result) and its revision."
+            ) from error
+
+    def resolve_entity(self, args: dict[str, Any], base_type: str = "VPMReference") -> tuple[Any, str, bool | None]:
+        """(entity, matched_by, physical id verified) for the selector
+        arguments shared by the open / insert tools: exactly one of `title`
+        (with optional `attribute`), `plm_external_id` or `physical_id`,
+        plus optional `revision` and `index`.
+
+        Several matches are never resolved by picking one. A requested
+        `revision` is checked against the read-back revision of the result:
+        an object of another revision is never returned, and one whose
+        revision cannot be read is only returned when the search itself was
+        restricted to that revision (callers report revision_matches). For
+        the physical id rule see find_by_physical_id."""
+        selectors = [k for k in ("title", "plm_external_id", "physical_id") if args.get(k)]
+        if len(selectors) != 1:
+            raise InvalidArgument(
+                "Pass exactly one of title, plm_external_id or physical_id "
+                f"(got {', '.join(selectors) or 'none'})."
+            )
+        selector = selectors[0]
+        revision = args.get("revision")
+        if selector != "title" and args.get("attribute"):
+            raise InvalidArgument("'attribute' only applies together with 'title'.")
+        if selector == "physical_id":
+            if revision or args.get("index") is not None:
+                raise InvalidArgument(
+                    "A physical id names exactly one object; 'revision' and 'index' do not "
+                    "apply to it."
+                )
+            entity, verified = self.find_by_physical_id(args["physical_id"], base_type)
+            return entity, selector, verified
+        index = args.get("index")
+        if selector == "plm_external_id":
+            attribute, value = "PLM_ExternalID", str(args["plm_external_id"]).strip()
+            # Validates the id (no wildcards) and drops other ids.
+            entities, applied = self._external_id_search(value, base_type, revision)
+        else:
+            attribute, value = args.get("attribute") or "V_Name", args["title"]
+            entities, applied = self.search_with_revision(value, base_type, attribute, revision)
+        description = f"{base_type} with {attribute}='{value}'"
+        if not revision:
+            return self.pick_one(entities, description, index), selector, None
+        description += f" revision {revision}"
+        if index is not None:
+            # 'index' is the position in the search result: pick it first,
+            # then make sure it is the requested revision.
+            entity = self.pick_one(entities, description, index)
+            self.filter_revision([entity], revision, description, criterion_applied=applied)
+            return entity, selector, None
+        entities = self.filter_revision(entities, revision, description, criterion_applied=applied)
+        return self.pick_one(entities, description, None), selector, None
+
+    def summary(self, entity: Any, index: int | None = None) -> dict[str, Any]:
+        """Normalized description of a PLM object: title, name
+        (PLM_ExternalID), revision, maturity ('current'), owner, modified,
+        part_number, physical_id (each only when readable), plus the
+        customized type when GetCustomType answers."""
+        row: dict[str, Any] = {}
+        if index is not None:
+            row["index"] = index
+        for key, attribute in SUMMARY_ATTRIBUTES:
+            value = self.attribute(entity, attribute)
+            if value is not None:
+                row[key] = value
+        custom = custom_type_of(entity)
+        if custom:
+            row["type"] = custom
+        if not any(key in row for key in ("title", "name")):
+            row["name"] = str(safe_get(entity, "Name", "<unnamed>"))
+        return row
+
+    def never_saved(self, plm_object: Any) -> bool:
+        """True when a PLM object carries neither owner nor maturity: content
+        created in this session that never reached the database (the same
+        signal the write guard uses). False proves nothing: it does not mean
+        the object is unmodified."""
+        if plm_object is None or not resolves(plm_object, "GetAttributeValue"):
+            return False
+        return self.attribute(plm_object, "owner") is None and self.attribute(plm_object, "current") is None
+
     # ── Attributes ──
 
     @staticmethod
@@ -1065,24 +1417,58 @@ class PLMSession:
         except Exception:
             return []
 
-    def find_occurrence(self, root: Any, name: str) -> Any:
-        """Depth-first search by instance name (PLM_ExternalID), then title."""
-        matches: list[Any] = []
+    def occurrence_reference(self, occurrence: Any) -> Any | None:
+        """VPMReference instantiated by a child occurrence, or None."""
+        instance = safe_get(occurrence, "InstanceOccurrenceOf")
+        if instance is None:
+            return None
+        return safe_get(instance, "ReferenceInstanceOf")
 
-        def visit(occurrence: Any) -> None:
+    def _occurrence_names(self, occurrence: Any) -> set[str]:
+        names = {self.occurrence_name(occurrence)}
+        reference = self.occurrence_reference(occurrence)
+        if reference is not None:
+            title = self.attribute(reference, "V_Name")
+            if title:
+                names.add(str(title))
+        return names
+
+    def _walk_path(self, root: Any, segments: list[str]) -> tuple[Any, Any, int] | None:
+        """Follow 'SubAssembly.1/Bolt.2' by instance name (or title) per level."""
+        parent, current = None, root
+        for segment in segments:
+            matches = [c for c in self.child_occurrences(current) if segment in self._occurrence_names(c)]
+            if not matches:
+                return None
+            if len(matches) > 1:
+                raise AmbiguousTarget(
+                    f"{len(matches)} components are named '{segment}' at that level of the path "
+                    f"'{'/'.join(segments)}'. Use instance names (PLM_ExternalID) from "
+                    "catia_list_components."
+                )
+            parent, current = current, matches[0]
+        return current, parent, len(segments)
+
+    def locate_occurrence(self, root: Any, name: str) -> tuple[Any, Any, int]:
+        """(occurrence, parent occurrence, depth) of a component.
+
+        `name` is an instance name (PLM_ExternalID), a reference title, or a
+        '/'-separated path of those from the root ('SubAssembly.1/Bolt.2',
+        as catia_list_components reports in `path`). A bare name is searched
+        depth-first through the whole structure and must be unique."""
+        matches: list[tuple[Any, Any, int]] = []
+
+        def visit(occurrence: Any, depth: int) -> None:
             for child in self.child_occurrences(occurrence):
-                instance = safe_get(child, "InstanceOccurrenceOf")
-                reference = safe_get(instance, "ReferenceInstanceOf") if instance else None
-                names = {self.occurrence_name(child)}
-                if reference is not None:
-                    title = self.attribute(reference, "V_Name")
-                    if title:
-                        names.add(str(title))
-                if name in names:
-                    matches.append(child)
-                visit(child)
+                if name in self._occurrence_names(child):
+                    matches.append((child, occurrence, depth))
+                visit(child, depth + 1)
 
-        visit(root)
+        visit(root, 1)
+        if not matches and "/" in name:
+            found = self._walk_path(root, [part for part in name.split("/") if part])
+            if found is not None:
+                return found
         if not matches:
             children = [self.occurrence_name(c) for c in self.child_occurrences(root)]
             raise ObjectNotFound(
@@ -1092,6 +1478,43 @@ class PLMSession:
         if len(matches) > 1:
             raise AmbiguousTarget(
                 f"{len(matches)} components are named '{name}'. Use the instance name "
-                "(PLM_ExternalID) shown by catia_get_product_tree."
+                "(PLM_ExternalID) or the '/'-separated path shown by catia_list_components."
             )
         return matches[0]
+
+    def find_occurrence(self, root: Any, name: str) -> Any:
+        """Depth-first search by instance name (PLM_ExternalID), then title."""
+        return self.locate_occurrence(root, name)[0]
+
+    def loaded_references(self, root: Any, cap: int = 300) -> tuple[list[dict[str, Any]], bool]:
+        """Distinct child references loaded under a root occurrence, with the
+        attributes a save preview needs. Returns (rows, complete).
+
+        Each row: title, name, revision, owner, maturity, instances (how many
+        occurrences use it), never_saved. Whether a loaded child is MODIFIED
+        cannot be read through the documented automation API; only
+        never-saved content is certain to be written by a save."""
+        nodes, stats = walk_tree(root, self.child_occurrences, max_depth=50, limit=cap, scan_cap=cap)
+        rows: dict[str, dict[str, Any]] = {}
+        for node in nodes:
+            reference = self.occurrence_reference(node.obj)
+            if reference is None:
+                continue
+            values = self.attributes(reference, ("V_Name", "PLM_ExternalID", "revision", "owner", "current"))
+            key = f"{values.get('PLM_ExternalID')}|{values.get('revision')}"
+            if values.get("PLM_ExternalID") is None:
+                key = f"instance:{self.occurrence_name(node.obj)}"
+            row = rows.get(key)
+            if row is None:
+                row = {
+                    "title": values.get("V_Name"),
+                    "name": values.get("PLM_ExternalID"),
+                    "revision": values.get("revision"),
+                    "owner": values.get("owner"),
+                    "maturity": values.get("current"),
+                    "instances": 0,
+                    "never_saved": values.get("owner") is None and values.get("current") is None,
+                }
+                rows[key] = row
+            row["instances"] += 1
+        return list(rows.values()), not stats["has_more"]

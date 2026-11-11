@@ -24,6 +24,7 @@ from catia_mcp.connection import PLATFORM_3DX, CATIAConnection
 from catia_mcp.server import CATIAMCPServer
 from catia_mcp.tools.drawing import DraftingTools
 from tests.fakes import App3DX, Coll, NewService, PLMObject, Selection, make_part
+from tests.fakes_drawing import WipingTable, WipingText
 
 
 def run(coro):
@@ -61,16 +62,34 @@ def payload(result) -> dict:
 
 
 class DimValue:
-    def __init__(self, value: float) -> None:
+    """Dimension value whose texts can be read back (GetPSText / GetBaultText
+    out-parameters) unless `readable` is False."""
+
+    def __init__(self, value: float, prefix="", suffix="", texts=("", "", "", ""), readable=True) -> None:
         self.Value = value
         self.ps: list[tuple] = []
         self.bault: list[tuple] = []
+        self.current_ps = (prefix, suffix)
+        self.current_bault = tuple(texts)
+        self.readable = readable
 
     def SetPSText(self, *args):
         self.ps.append(args)
+        self.current_ps = tuple(args[1:])
 
     def SetBaultText(self, *args):
         self.bault.append(args)
+        self.current_bault = tuple(args[1:])
+
+    def _outs_GetPSText(self, index):
+        if not self.readable:
+            raise RuntimeError("GetPSText unavailable")
+        return list(self.current_ps)
+
+    def _outs_GetBaultText(self, index):
+        if not self.readable:
+            raise RuntimeError("GetBaultText unavailable")
+        return list(self.current_bault)
 
 
 class Dim:
@@ -88,44 +107,10 @@ class Dim:
         self.moves.append(args)
 
 
-class Table:
-    def __init__(self, name: str, rows: int = 3, cols: int = 2) -> None:
-        self.Name = name
-        self.NumberOfRows = rows
-        self.NumberOfColumns = cols
-        self.cells: dict[tuple[int, int], str] = {}
-        self.cell_objects: dict[tuple[int, int], Text] = {}
-        self.AnchorPoint = 0
-        self.x = self.y = 0.0
-
-    def SetCellString(self, r, c, s):
-        self.cells[(r, c)] = s
-
-    def GetCellString(self, r, c):
-        return self.cells.get((r, c), "")
-
-    def GetCellObject(self, r, c):
-        return self.cell_objects.setdefault((r, c), Text(f"cell{r}{c}", table=self, cell=(r, c)))
-
-
-class Text:
-    def __init__(self, name: str, table: Table | None = None, cell=None) -> None:
-        self.Name = name
-        self.Text = ""
-        self.x = self.y = 0.0
-        self.font_sizes: list[tuple] = []
-        self.links: list[tuple] = []
-        self.table, self.cell = table, cell
-
-    def SetFontSize(self, *args):
-        self.font_sizes.append(args)
-
-    def InsertAttributeLink(self, *args):
-        self.links.append(args)
-        value = args[2].GetAttributeValue(args[4])
-        if self.table is not None:
-            self.table.cells[self.cell] = value
-        self.Text = value
+# DrawingTable / DrawingText doubles that WIPE formatting on a content write
+# and take 1-based positions, like R428 (tests/fakes_drawing.py).
+Table = WipingTable
+Text = WipingText
 
 
 def make_view(name: str, dims=(), tables=(), texts=(), geometry=()) -> SimpleNamespace:
@@ -291,7 +276,9 @@ def test_set_sheet_sets_paper_orientation_projection_and_reads_back():
         "paper_size": "A1", "orientation": "landscape", "projection": "third_angle",
     }))
     assert (sheet.PaperSize, sheet.Orientation, sheet.ProjectionMethod) == (3, 1, 1)
-    assert data["read_back"]["PaperSize"] == 3 and data["read_back"]["ProjectionMethod"] == 1
+    assert data["ok"] is True and data["tool"] == "catia_drawing_set_sheet"
+    read_back = data["data"]["read_back"]
+    assert read_back["PaperSize"] == 3 and read_back["ProjectionMethod"] == 1
     assert data["warnings"] == []  # all three field-proven
 
 
@@ -354,7 +341,8 @@ def test_set_table_cell_and_edit_text_default_to_background_view():
         "row": 1, "column": 2, "text": "BLOCK", "cells": [{"row": 2, "column": 1, "text": "A"}],
     }))
     assert table.cells == {(1, 2): "BLOCK", (2, 1): "A"}
-    assert [c["read_back"] for c in data["cells"]] == ["BLOCK", "A"]
+    assert [c["read_back"] for c in data["data"]["cells"]] == ["BLOCK", "A"]
+    assert all(c["format_preserved"] for c in data["data"]["cells"])
     outside = call(app, "catia_drawing_set_table_cell", {"row": 9, "column": 1, "text": "x"})
     assert outside.structuredContent["code"] == "INVALID_ARGUMENT"
 

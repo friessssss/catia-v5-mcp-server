@@ -7,7 +7,6 @@ they prove orchestration, not live CATIA behaviour.
 
 from __future__ import annotations
 
-import json
 import math
 from types import SimpleNamespace
 
@@ -17,6 +16,7 @@ from catia_mcp.connection import PLATFORM_3DX, CATIAConnection
 from catia_mcp.errors import CATIAToolError, InvalidArgument, ObjectNotFound, UnsupportedCapability
 from catia_mcp.tools.drawing_annotate import DrawingAnnotateTools
 from tests.fakes import App3DX, Coll, PLMObject, Selection
+from tests.fakes_drawing import Tables, Texts, WipingTable, WipingText
 
 # ── doubles ──
 
@@ -59,88 +59,14 @@ class Dim:
         return self.value
 
 
-class Text:
-    def __init__(self, text: str, x: float, y: float, name: str) -> None:
-        self.Text, self.x, self.y, self.Name = text, x, y, name
-        self.FrameType = 0
-        self.font_sizes: list[tuple] = []
-        self.font_size = 3.5
-
-    def SetFontSize(self, *args):
-        self.font_sizes.append(args)
-
-    def GetFontSize(self, *args):
-        return self.font_size
+def Text(text: str, x: float, y: float, name: str) -> WipingText:
+    """A DrawingText double that wipes its formatting on a content write and
+    takes 1-based positions (tests/fakes_drawing.py)."""
+    return WipingText(name, text, x, y)
 
 
-class Texts(Coll):
-    def __init__(self, items=None) -> None:
-        super().__init__(items)
-        self.counter = 100
-
-    def Add(self, text, x, y):
-        self.counter += 1
-        t = Text(text, x, y, f"Text.{self.counter}")
-        self.append(t)
-        return t
-
-
-class Cell:
-    def __init__(self) -> None:
-        self.font_names: list[tuple] = []
-        self.font_sizes: list[tuple] = []
-
-    def SetFontName(self, *args):
-        self.font_names.append(args)
-
-    def SetFontSize(self, *args):
-        self.font_sizes.append(args)
-
-    def GetFontName(self, *args):
-        return "SOURCE FONT"
-
-    def GetFontSize(self, *args):
-        return 2.5
-
-
-class Table:
-    def __init__(self, name, x, y, rows, cols, row_height, col_width) -> None:
-        self.Name, self.x, self.y = name, x, y
-        self.NumberOfRows, self.NumberOfColumns = rows, cols
-        self.row_height = row_height
-        self.widths = {c: col_width for c in range(1, cols + 1)}
-        self.cells: dict[tuple[int, int], str] = {}
-        self.cell_objects: dict[tuple[int, int], Cell] = {}
-
-    def SetColumnSize(self, c, w):
-        self.widths[c] = w
-
-    def GetColumnSize(self, c):
-        return self.widths[c]
-
-    def GetRowSize(self, r):
-        return self.row_height
-
-    def SetCellString(self, r, c, s):
-        self.cells[(r, c)] = s
-
-    def GetCellString(self, r, c):
-        return self.cells.get((r, c), "")
-
-    def GetCellObject(self, r, c):
-        return self.cell_objects.setdefault((r, c), Cell())
-
-
-class Tables(Coll):
-    def __init__(self, items=None) -> None:
-        super().__init__(items)
-        self.calls: list[tuple] = []
-
-    def Add(self, *args):
-        self.calls.append(args)
-        t = Table(f"Table.{len(self.items) + 1}", *args)
-        self.append(t)
-        return t
+def Table(name, x, y, rows, cols, row_height, col_width) -> WipingTable:
+    return WipingTable(name, rows, cols, x, y, row_height, col_width)
 
 
 def make_view(name, *, x=0.0, y=0.0, ox=0.0, oy=0.0, scale=1.0, angle=0.0, dims=(), texts=(), tables=()):
@@ -183,7 +109,12 @@ def setup(*user_views):
 
 
 def run(tools, name, args):
-    return json.loads(tools.execute(name, args))
+    """The structured result's data, with the envelope's warnings alongside
+    (0.4.0: these tools return operation_result envelopes, not JSON text)."""
+    result = tools.execute(name, args)
+    assert result["ok"] is True and result["code"] == "OK" and result["tool"] == name, result
+    assert result["effects"]["modified"] is True
+    return {**result["data"], "warnings": result["warnings"]}
 
 
 # ── definitions ──
@@ -367,14 +298,11 @@ def test_add_flag_refuses_rotated_view_and_missing_axis():
 def test_add_flag_frame_not_taken_is_rolled_back():
     view = make_view("Front View")
 
-    class StuckText(Text):
-        def __setattr__(self, key, value):
-            if key == "FrameType" and hasattr(self, "FrameType"):
-                return  # silently ignored
-            super().__setattr__(key, value)
+    class StuckText(WipingText):
+        FrameType = property(lambda self: 0, lambda self, value: None)  # silently ignored
 
     def add(text, x, y):
-        t = StuckText(text, x, y, "Text.1")
+        t = StuckText("Text.1", text, x, y)
         view.Texts.append(t)
         return t
 
@@ -392,8 +320,7 @@ def test_add_flag_frame_not_taken_is_rolled_back():
 
 
 def test_add_datum_uses_next_free_number_and_rectangle_frame():
-    existing_a = Text("A", 0, 0, "Datum Feature.1")
-    existing_a.font_size = 5.0
+    existing_a = Text("A", 0, 0, "Datum Feature.1").style(1, 1, size=5.0)
     other = make_view("Top View", texts=[existing_a, Text("B", 0, 0, "Datum Feature.3")])
     front = make_view("Front View", ox=100.0, oy=50.0)
     tools, _, _ = setup(other, front)
@@ -417,8 +344,7 @@ def test_add_datum_warns_on_duplicate_letter():
 
 
 def test_add_datum_ignores_unusable_copied_font_size():
-    existing = Text("A", 0, 0, "Datum Feature.1")
-    existing.font_size = 0.0
+    existing = Text("A", 0, 0, "Datum Feature.1").style(1, 1, size=0.0)
     front = make_view("Front View")
     tools, _, _ = setup(make_view("Top View", texts=[existing]), front)
     data = run(tools, "catia_drawing_add_datum",
@@ -463,6 +389,8 @@ def test_fcf_symbol_glyphs(symbol, glyph):
 def test_fcf_style_from_copies_widths_row_height_and_font():
     source = Table("Table.9", 0, 0, 1, 5, 6.0, 0)
     source.widths = {1: 6.0, 2: 12.0, 3: 5.0, 4: 5.0, 5: 5.0}
+    source.SetCellString(1, 1, "⌓")
+    source.GetCellObject(1, 1).style(1, 1, font="SOURCE FONT", size=2.5)
     note_view = make_view("background", tables=[source])
     note_view.Name = "View.2b"
     front = make_view("Front View")

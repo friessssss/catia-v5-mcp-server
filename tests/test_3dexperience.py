@@ -8,7 +8,6 @@ touching CATIA); they do not prove live 3DEXPERIENCE API behavior.
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from types import SimpleNamespace
 
@@ -321,9 +320,14 @@ def test_compose_position_rotates_axes_about_own_origin():
 def test_v5_list_and_move_components_read_positions_through_evaluate():
     position_values = [1, 0, 0, 0, 1, 0, 0, 0, 1, 5, 6, 7]
     written = []
+
+    def set_components(matrix):
+        written.append(list(matrix))
+        position_values[:] = list(matrix)  # the move is verified by read-back
+
     position = SimpleNamespace(
         _fill_GetComponents=lambda: list(position_values),
-        SetComponents=lambda m: written.append(list(m)),
+        SetComponents=set_components,
     )
     component = SimpleNamespace(Name="Bolt.1", PartNumber="Bolt", Position=position)
     product = SimpleNamespace(Products=Coll([component]))
@@ -334,13 +338,19 @@ def test_v5_list_and_move_components_read_positions_through_evaluate():
         ActiveWindow=SimpleNamespace(ActiveViewer=SimpleNamespace(Reframe=lambda: None)),
     )
     listed = run(call(server_on(app, PLATFORM_V5), "catia_list_components"))
-    assert '"x": 5' in text(listed) and '"z": 7' in text(listed)
+    row = listed.structuredContent["data"]["components"][0]
+    assert row["instance_name"] == "Bolt.1" and row["reference"] == {"part_number": "Bolt"}
+    assert row["position_relative"]["origin_mm"] == [5, 6, 7]
+    assert row["position_absolute"] == row["position_relative"]  # top level
 
     moved = run(call(server_on(app, PLATFORM_V5), "catia_move_component",
                      {"component_name": "Bolt.1", "tx": 1, "rz": 90}))
     assert not moved.isError, text(moved)
     assert [round(v, 9) for v in written[0][:3]] == [0, 1, 0]  # rotation kept orthonormal
     assert written[0][9:] == [6, 6, 7]
+    data = moved.structuredContent["data"]
+    assert data["verified"] is True and data["position_after"]["origin_mm"] == [6, 6, 7]
+    assert moved.structuredContent["effects"]["modified"] is True
 
 
 def test_3dx_constraints_report_unsupported_without_touching_the_model():
@@ -373,7 +383,10 @@ def test_insert_existing_component_pastes_under_root_and_verifies_count():
     assert not result.isError, text(result)
     assert "0 -> 1 children" in text(result)
     assert app.ActiveEditor is target
-    assert app.Windows.Item(2).closed is True
+    # Only the source window this call opened is closed, and the result says so.
+    assert app.Windows.Item(2).closed is True and app.Windows.Item(1).closed is False
+    assert result.structuredContent["data"]["source_editor_closed"] is True
+    assert result.structuredContent["data"]["source_was_already_open"] is False
 
 
 # ── Measurement backend ──
@@ -517,7 +530,7 @@ def test_topology_after_a_boolean_comes_from_the_body(platform):
     3DEXPERIENCE always searches the body."""
     app = _app_with_part(_boolean_last_part([]), platform)
     listed = run(call(server_on(app, platform), "catia_list_faces"))
-    assert not listed.isError and len(json.loads(text(listed))) == 15
+    assert not listed.isError and len(listed.structuredContent["data"]["cells"]) == 15
     assert topology_reference(_connected(app, platform), "Face", 15) == "body-15"
 
 
@@ -525,7 +538,7 @@ def test_v5_topology_keeps_the_last_shape_enumeration_when_it_has_cells():
     last = [SimpleNamespace(Reference=f"last-{i}") for i in range(1, 4)]
     app = _v5_app(_boolean_last_part(last))
     listed = run(call(server_on(app, PLATFORM_V5), "catia_list_faces"))
-    assert len(json.loads(text(listed))) == 3
+    assert len(listed.structuredContent["data"]["cells"]) == 3
     assert topology_reference(_connected(app, PLATFORM_V5), "Face", 2) == "last-2"
 
 
@@ -556,11 +569,11 @@ def test_3dx_topology_comes_from_the_body_when_the_last_feature_is_a_hole():
     app = _app_with_part(part, PLATFORM_3DX, {"MeasurableService": points})
 
     faces = run(call(server_on(app), "catia_list_faces"))
-    assert len(json.loads(text(faces))) == 14
+    assert len(faces.structuredContent["data"]["cells"]) == 14
     edges = run(call(server_on(app), "catia_list_edges"))
-    assert len(json.loads(text(edges))) == 20
+    assert len(edges.structuredContent["data"]["cells"]) == 20
     box = run(call(server_on(app), "catia_get_bounding_box"))
-    assert json.loads(text(box))["dimensions"] == {"length_x": 100.0, "length_y": 60.0, "length_z": 40.0}
+    assert box.structuredContent["data"]["dimensions"] == {"length_x": 100.0, "length_y": 60.0, "length_z": 40.0}
     assert topology_reference(_connected(app), "Face", 14) == "body-face-14"
 
 
@@ -767,7 +780,7 @@ def test_pocket_removing_material_reports_the_removed_volume(platform):
     assert (
         f"Pocket 'Pocket.1' created: 20 mm deep. Removed {_D8_DEPTH20_MM3:.1f} mm3 "
         f"(240000.0 -> {_BLOCK_MM3 - _D8_DEPTH20_MM3:.1f})."
-    ) == text(result)
+    ) == result.structuredContent["message"]
 
 
 @pytest.mark.parametrize("platform", _PLATFORMS)
@@ -848,7 +861,7 @@ def test_sweep_with_the_required_material_change_reports_the_volumes(platform, t
     result = run(call(_measured_server(part, volume, platform), tool, _SWEEP_ARGS))
     assert not result.isError, text(result)
     assert created == [(feature, "Profile", "Spine")]
-    assert text(result) == (
+    assert result.structuredContent["message"] == (
         f"{feature.split('.')[0]} '{feature}' created along 'Spine'. "
         f"Volume 240000.0 -> {_BLOCK_MM3 + delta:.1f} mm3."
     )
@@ -1108,41 +1121,41 @@ class _FakeTypeInfo:
         ]
         self.names = {1: ("GetThing", "iValue", "oResult"), 2: ("Title",), 3: ("Title", "value")}
 
-    def GetTypeAttr(self):  # noqa: N802
+    def GetTypeAttr(self):
         return (None, 0, 0, 0, 0, 4, len(self.funcs), 0, 0)
 
-    def GetFuncDesc(self, j):  # noqa: N802
+    def GetFuncDesc(self, j):
         return self.funcs[j]
 
-    def GetNames(self, memid):  # noqa: N802
+    def GetNames(self, memid):
         return self.names[memid]
 
-    def GetDocumentation(self, index):  # noqa: N802
+    def GetDocumentation(self, index):
         return ("ThingService", "", 0, "")
 
 
 class _FakeEnumInfo:
-    def GetTypeAttr(self):  # noqa: N802
+    def GetTypeAttr(self):
         return (None, 0, 0, 0, 0, 0, 0, 2, 0)
 
-    def GetVarDesc(self, j):  # noqa: N802
+    def GetVarDesc(self, j):
         return SimpleNamespace(memid=j, value=[0, 8][j])
 
-    def GetNames(self, memid):  # noqa: N802
+    def GetNames(self, memid):
         return (["CATMeasurableUnknown", "CATMeasurablePoint"][memid],)
 
 
 class _FakeTypeLib:
-    def GetTypeInfoCount(self):  # noqa: N802
+    def GetTypeInfoCount(self):
         return 2
 
-    def GetTypeInfoType(self, i):  # noqa: N802
+    def GetTypeInfoType(self, i):
         return [4, 0][i]
 
-    def GetDocumentation(self, i):  # noqa: N802
+    def GetDocumentation(self, i):
         return (["ThingService", "CATMeasurableType"][i], "", 0, "")
 
-    def GetTypeInfo(self, i):  # noqa: N802
+    def GetTypeInfo(self, i):
         return _FakeEnumInfo()
 
 
@@ -1210,7 +1223,8 @@ def test_v5_editor_free_tools_unchanged_on_v5():
     docs = SimpleNamespace(Count=0)
     app = SimpleNamespace(Caption="CATIA V5", Documents=docs)
     result = run(call(server_on(app, PLATFORM_V5), "catia_list_documents"))
-    assert text(result) == "No documents open in CATIA"
+    assert result.structuredContent["message"] == "No documents open in CATIA"
+    assert result.structuredContent["data"] == {"platform": "V5", "count": 0, "documents": []}
 
 
 def test_editor_double_is_not_mistaken_for_a_part():

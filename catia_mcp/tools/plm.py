@@ -3,18 +3,31 @@
 Database search and open, and PLM attributes, exist only on 3DEXPERIENCE.
 The product tree works on both platforms (V5 Products recursion,
 3DEXPERIENCE occurrence recursion).
+
+Every tool returns a structured operation_result. Objects are described with
+the same normalized keys everywhere (PLMSession.summary): title (V_Name),
+name (PLM_ExternalID), revision, maturity ('current'), owner, modified,
+part_number (V_PartNumber) and physical_id, each only when readable.
+
+Opening is deterministic: catia_open_from_database takes exactly one of
+title, plm_external_id or physical_id, so a hit of the platform web-services
+search can be opened in the CATIA session without guessing. Opening by
+physical id is UNVALIDATED LIVE (see PLMSession.find_by_physical_id).
+
+Not provided, because no documented automation service is known for them:
+where-used, revision families (search by PLM_ExternalID lists the revisions
+the session can see), maturity changes. Maturity is read-only ('current').
 """
 
 from __future__ import annotations
 
-import json
 import time
 from typing import Any
 
 from catia_mcp.automation import com_name, iter_items, name_exists, safe_get
 from catia_mcp.connection import PLATFORM_3DX, CATIAConnection
-from catia_mcp.errors import InvalidArgument, UnsupportedCapability
-from catia_mcp.plm import STANDARD_ATTRIBUTES, PLMSession, custom_type_of
+from catia_mcp.errors import CATIAToolError, InvalidArgument, UnsupportedCapability, after_mutation
+from catia_mcp.plm import STANDARD_ATTRIBUTES, PLMSession, TreeNode, custom_type_of, walk_tree
 from catia_mcp.results import operation_result
 
 # The Enterprise Item Number (EIN) lives in V_PartNumber on the 3D Part's root
@@ -52,6 +65,24 @@ _TYPE_HELP = (
 )
 
 
+
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+# Stated in every result that wrote V_PartNumber: the write is confirmed in
+# the session only.
+EIN_UNVERIFIED_WARNING = (
+    "V_PartNumber (Enterprise Item Number) write semantics are UNVERIFIED on a live "
+    "3DEXPERIENCE site: the value was read back in the session, but whether the "
+    "site's numbering service accepts, replaces or rejects it at save time is not "
+    "confirmed. Verify after catia_save_document, or assign the EIN in the CATIA UI."
+)
+
+
 class PLMTools:
     """3DEXPERIENCE PLM database tools plus a cross-platform product tree."""
 
@@ -64,9 +95,12 @@ class PLMTools:
             {
                 "name": "catia_search_database",
                 "description": (
-                    "3DEXPERIENCE only: search the 3DSpace database by title (V_Name) "
-                    "or another attribute; '*' works as a wildcard. Returns title, "
-                    "name (PLM_ExternalID), revision, maturity, owner. Read-only."
+                    "3DEXPERIENCE only: search the 3DSpace database through the CATIA "
+                    "session by title (V_Name) or another attribute; '*' works as a "
+                    "wildcard. Returns structured rows: index, title, name "
+                    "(PLM_ExternalID), revision, maturity, owner, modified, part_number "
+                    "and physical_id where readable. Searching PLM_ExternalID lists the "
+                    "revisions of one object. Read-only."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -83,26 +117,54 @@ class PLMTools:
                             "maximum": 200,
                             "description": "Maximum rows returned (default 25)",
                         },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Rows to skip (paging; default 0). 'index' stays the "
+                            "1-based position in the full result, usable with catia_open_from_database.",
+                        },
                     },
                     "required": ["query"],
+                    "additionalProperties": False,
                 },
+                "annotations": {"title": "Search the 3DSpace database", **_READ_ONLY},
             },
             {
                 "name": "catia_open_from_database",
                 "description": (
                     "3DEXPERIENCE only: open an object from the 3DSpace database in a new "
-                    "editor (search + PLMOpen). Refuses to guess when several objects "
-                    "match: pass 'revision' or the 1-based 'index' from "
-                    "catia_search_database."
+                    "editor (session search + PLMOpen). Pass exactly one of: 'title' "
+                    "(V_Name, or the value of 'attribute'), 'plm_external_id' (exact name, "
+                    "e.g. the 'name' of a platform search hit) or 'physical_id' (32 hex, "
+                    "the platform 'physicalid'; UNVALIDATED on a live site, falls back to a "
+                    "typed error naming plm_external_id). Several matches fail with "
+                    "AMBIGUOUS_TARGET until 'revision' or the 1-based 'index' from "
+                    "catia_search_database picks one. A requested revision is checked "
+                    "against the object's read-back revision: another revision is never "
+                    "opened (OBJECT_NOT_FOUND names the revisions found), and "
+                    "data.revision_verified=false plus a warning says when the revision "
+                    "could not be read back. A physical id is accepted when it reads back "
+                    "from the object (data.physical_id_verified=true), or, unread, as the "
+                    "single result of a search that a control search shows to filter by "
+                    "physical id (physical_id_verified=false plus a warning)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "title": {"type": "string", "description": "Title (V_Name) or value of 'attribute'"},
+                        "plm_external_id": {
+                            "type": "string",
+                            "description": "Exact PLM_ExternalID (name), no wildcards",
+                        },
+                        "physical_id": {
+                            "type": "string",
+                            "pattern": "^[0-9A-Fa-f]{32}$",
+                            "description": "3DSpace physical id (32 hex characters)",
+                        },
                         "type": {"type": "string", "description": _TYPE_HELP},
                         "attribute": {
                             "type": "string",
-                            "description": "Attribute to match (default 'V_Name')",
+                            "description": "With 'title' only: attribute to match (default 'V_Name')",
                         },
                         "revision": {"type": "string", "description": "Optional revision to pick, e.g. 'A.1'"},
                         "index": {
@@ -111,7 +173,14 @@ class PLMTools:
                             "description": "1-based result index when several objects match",
                         },
                     },
-                    "required": ["title"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Open from the 3DSpace database",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": True,
                 },
             },
             {
@@ -121,7 +190,8 @@ class PLMTools:
                     "PLM_ExternalID, part number / EIN V_PartNumber, revision, maturity "
                     "'current', description, owner, ...) of the active editor's content. "
                     "In a 3D Part editor 'auto' reads the 3D Part itself (root reference), "
-                    "not its inner 3D Shape. Reports which object was read."
+                    "not its inner 3D Shape. Reports which object was read; data.maturity "
+                    "always carries the maturity state when it is readable."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -133,6 +203,7 @@ class PLMTools:
                         },
                         "target": {"type": "string", "enum": list(_TARGETS), "description": _TARGET_HELP},
                     },
+                    "additionalProperties": False,
                 },
                 "annotations": {
                     "title": "Read PLM attributes",
@@ -152,7 +223,9 @@ class PLMTools:
                     "and your role decide which attributes are writable. V_PartNumber "
                     "(the Enterprise Item Number) is usually assigned by the site's "
                     "numbering service: if CATIA refuses it or the read-back is "
-                    "unchanged, this fails with UNSUPPORTED_CAPABILITY."
+                    "unchanged, this fails with UNSUPPORTED_CAPABILITY; when it is "
+                    "accepted the result carries a warning that the write is UNVERIFIED "
+                    "beyond the session read-back."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -165,6 +238,14 @@ class PLMTools:
                         "target": {"type": "string", "enum": list(_TARGETS), "description": _TARGET_HELP},
                     },
                     "required": ["attributes"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Set PLM attributes",
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             },
             {
@@ -178,7 +259,8 @@ class PLMTools:
                     "(Application.StartCommand) and reports whether a number appeared; "
                     "if CATIA opens a dialog, the user must complete it, then read the "
                     "number with catia_get_plm_attributes target='part'. An existing "
-                    "number is never replaced unless part_number is given."
+                    "number is never replaced unless part_number is given. Results that "
+                    "wrote a number carry an UNVERIFIED warning."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -195,6 +277,7 @@ class PLMTools:
                             ),
                         },
                     },
+                    "additionalProperties": False,
                 },
                 "annotations": {
                     "title": "Assign part number / EIN",
@@ -207,9 +290,13 @@ class PLMTools:
             {
                 "name": "catia_get_product_tree",
                 "description": (
-                    "Return the product structure of the active product as a tree: V5 "
-                    "components (name, part number), 3DEXPERIENCE occurrences (instance "
-                    "name, reference title, revision, leaf or sub-assembly)."
+                    "Product structure of the active product as a flat, pre-order list of "
+                    "nodes with paging: index, depth, path ('SubAssembly.1/Bolt.2'), "
+                    "parent_path, child_count, and per platform V5 name / part_number or "
+                    "3DEXPERIENCE instance, title, name (PLM_ExternalID), revision, "
+                    "maturity, kind. Bound the answer with max_depth and limit; continue "
+                    "with offset = data.next_offset while data.has_more. No positions "
+                    "(use catia_list_components for transforms). Read-only."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -218,14 +305,34 @@ class PLMTools:
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 50,
-                            "description": "Maximum depth (default 10)",
+                            "description": "Deepest level listed (1 = direct children; default 10). "
+                            "Nodes cut off here report depth_truncated.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000,
+                            "description": "Maximum nodes returned (default 200)",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Pre-order nodes to skip (default 0)",
                         },
                     },
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Product tree",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             },
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         match tool_name:
             case "catia_search_database":
                 return self._search(arguments)
@@ -238,48 +345,106 @@ class PLMTools:
             case "catia_assign_part_number":
                 return self._assign_part_number(arguments.get("part_number"), arguments.get("command"))
             case "catia_get_product_tree":
-                return self._product_tree(int(arguments.get("max_depth", 10)))
+                return self._product_tree(
+                    int(arguments.get("max_depth", 10)),
+                    int(arguments.get("limit", 200)),
+                    int(arguments.get("offset", 0)),
+                )
             case _:
                 raise ValueError(f"Unknown PLM tool: {tool_name}")
 
-    def _search(self, args: dict[str, Any]) -> str:
+    # ── Search / open ──
+
+    def _search(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         self.conn.require_platform(PLATFORM_3DX, "catia_search_database")
         base_type = args.get("type") or "VPMReference"
         attribute = args.get("attribute") or "V_Name"
         limit = int(args.get("max_results", 25))
+        offset = int(args.get("offset", 0))
         entities = self.plm.search(args["query"], base_type, attribute)
-        rows = [self.plm.describe(e, i) for i, e in enumerate(entities[:limit], start=1)]
-        return json.dumps(
-            {
+        window = entities[offset: offset + limit]
+        rows = [self.plm.summary(e, i) for i, e in enumerate(window, start=offset + 1)]
+        end = offset + len(rows)
+        has_more = end < len(entities)
+        return operation_result(
+            tool="catia_search_database",
+            ok=True,
+            code="OK",
+            message=(
+                f"{len(entities)} {base_type} object(s) match {attribute}='{args['query']}'; "
+                f"returned {len(rows)}" + (f" from offset {offset}" if offset else "") + "."
+            ),
+            data={
                 "query": args["query"],
                 "type": base_type,
                 "attribute": attribute,
                 "total": len(entities),
                 "returned": len(rows),
+                "offset": offset,
+                "has_more": has_more,
+                "next_offset": end if has_more else None,
                 "results": rows,
             },
-            indent=2,
-            ensure_ascii=False,
+            modified=False,
         )
 
-    def _open(self, args: dict[str, Any]) -> str:
+    def _open(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         self.conn.require_platform(PLATFORM_3DX, "catia_open_from_database")
         base_type = args.get("type") or "VPMReference"
-        attribute = args.get("attribute") or "V_Name"
-        extra = {"revision": args["revision"]} if args.get("revision") else None
-        entities = self.plm.search(args["title"], base_type, attribute, extra)
-        description = f"{base_type} with {attribute}='{args['title']}'" + (
-            f" revision {args['revision']}" if args.get("revision") else ""
-        )
-        entity = self.plm.pick_one(entities, description, args.get("index"))
-        summary = self.plm.describe(entity)
+        entity, matched_by, verified = self.plm.resolve_entity(args, base_type)
+        summary = self.plm.summary(entity)
+        editors_before = self.plm.editor_count()
         self.plm.open_entity(entity)
-        obj = self.conn.active_object()
-        return (
-            f"Opened {self.conn.classify(obj)} '{self.plm.title_of(obj)}' "
-            f"({', '.join(f'{k}={v}' for k, v in summary.items())}) in a new editor."
+        with after_mutation():
+            obj = self.conn.active_object()
+            kind = self.conn.classify(obj)
+            title = self.plm.title_of(obj)
+        editors_after = self.plm.editor_count()
+        warnings: list[str] = []
+        if matched_by == "physical_id" and not verified:
+            warnings.append(
+                "The physical id could not be read back from the object: it was opened as "
+                "the single result of the physical-id search. Check data.opened."
+            )
+        revision = args.get("revision")
+        revision_verified = self.plm.revision_matches(entity, revision) is True if revision else None
+        if revision and not revision_verified:
+            warnings.append(
+                f"Revision {revision} could not be read back from the opened object (the "
+                "search was restricted to it, but the object does not answer its "
+                "revision). Confirm data.opened before relying on it."
+            )
+        if editors_before is not None and editors_after is not None and editors_after <= editors_before:
+            warnings.append(
+                "The number of open editors did not increase: the object may already have "
+                "been open (its editor is now active)."
+            )
+        data: dict[str, Any] = {
+            "opened": summary,
+            "matched_by": matched_by,
+            "type": base_type,
+            "editor": {"type": kind, "title": title},
+            "editors_before": editors_before,
+            "editors_after": editors_after,
+        }
+        if matched_by == "physical_id":
+            data["physical_id_verified"] = bool(verified)
+        if revision:
+            data["revision_verified"] = revision_verified
+        return operation_result(
+            tool="catia_open_from_database",
+            ok=True,
+            code="OK",
+            message=(
+                f"Opened {kind} '{title}' ("
+                + ", ".join(f"{k}={v}" for k, v in summary.items())
+                + ") in a new editor."
+            ),
+            data=data,
+            modified=False,
+            warnings=warnings,
         )
 
     # ── Attribute target ──
@@ -329,42 +494,66 @@ class PLMTools:
                 info["type"] = interface
         return info
 
-    def _get_attributes(self, names: list[str] | None, target: str = "auto") -> str:
+    def _get_attributes(self, names: list[str] | None, target: str = "auto") -> dict[str, Any]:
         self.conn.ensure_connected()
         self.conn.require_platform(PLATFORM_3DX, "catia_get_plm_attributes")
         plm_object, read_from = self._target(target)
         wanted = list(names) if names else list(STANDARD_ATTRIBUTES)
         values = self.plm.attributes(plm_object, wanted)
         missing = [n for n in wanted if n not in values]
-        result: dict[str, Any] = {"read_from": read_from, "attributes": values}
-        if missing:
-            result["unavailable"] = missing
+        maturity = values.get("current")
+        if maturity is None and "current" not in wanted:
+            maturity = self.plm.attribute(plm_object, "current")
+        data: dict[str, Any] = {
+            "read_from": read_from,
+            "attributes": values,
+            "unavailable": missing,
+            "maturity": maturity,
+        }
+        warnings: list[str] = []
         if PART_NUMBER_ATTRIBUTE in missing and read_from["level"].startswith("3D Part"):
-            result["note"] = (
+            data["note"] = (
                 "V_PartNumber is empty: no Enterprise Item Number is assigned yet "
                 "(catia_assign_part_number, or 'Assign Enterprise Item Number' in the UI)."
             )
-        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
+        if maturity is None:
+            warnings.append(
+                "No maturity ('current') is readable: the content was never saved to the "
+                "database, or this object type carries none."
+            )
+        return operation_result(
+            tool="catia_get_plm_attributes",
+            ok=True,
+            code="OK",
+            message=(
+                f"Read {len(values)} of {len(wanted)} attribute(s) from {read_from['level']} "
+                f"'{read_from['title']}'" + (f" (maturity {maturity})." if maturity else ".")
+            ),
+            data=data,
+            modified=False,
+            warnings=warnings,
+        )
 
-    def _set_attributes(self, attributes: dict[str, Any], target: str = "auto") -> str:
+    def _set_attributes(self, attributes: dict[str, Any], target: str = "auto") -> dict[str, Any]:
         self.conn.ensure_connected()
         self.conn.require_platform(PLATFORM_3DX, "catia_set_plm_attributes")
         if not attributes:
             raise InvalidArgument("attributes must name at least one attribute.")
         plm_object, written_to = self._target(target)
-        applied, failed, differs = {}, {}, {}
+        applied, failed, differs, previous = {}, {}, {}, {}
         part_number_error: str | None = None
         for name, value in attributes.items():
             before = self.plm.attribute(plm_object, name)
             try:
                 plm_object.SetAttributeValue(name, value)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- optional COM member probe
                 failed[name] = str(e)
                 if name == PART_NUMBER_ATTRIBUTE:
                     part_number_error = f"CATIA refused the write ({e})"
                 continue
             after = self.plm.attribute(plm_object, name)
             applied[name] = after
+            previous[name] = before
             if _text(after) != _text(value):
                 differs[name] = {"requested": value, "read_back": after}
                 if name == PART_NUMBER_ATTRIBUTE and _text(after) == _text(before):
@@ -384,18 +573,46 @@ class PLMTools:
                 modified=bool(others),
             )
         if not applied:
-            raise RuntimeError(
+            raise CATIAToolError(
                 "No attribute could be set: "
                 + "; ".join(f"{k}: {v}" for k, v in failed.items())
-                + ". The attribute may be read-only for your role, or not part of this type."
+                + ". The attribute may be read-only for your role, or not part of this type.",
+                code="ATTRIBUTE_WRITE_REFUSED",
+                modified=False,
             )
-        result: dict[str, Any] = {"written_to": written_to, "applied": applied, "saved": False}
+        changed = [n for n in applied if _text(applied[n]) != _text(previous[n])]
+        warnings: list[str] = []
+        if PART_NUMBER_ATTRIBUTE in applied:
+            warnings.append(EIN_UNVERIFIED_WARNING)
         if failed:
-            result["failed"] = failed
+            warnings.append("Not written (CATIA refused): " + ", ".join(failed) + ".")
         if differs:
-            result["read_back_differs"] = differs
-        result["note"] = "Changes are in session only until catia_save_document."
-        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
+            warnings.append(
+                "Read-back differs from the requested value for: " + ", ".join(differs) + "."
+            )
+        data: dict[str, Any] = {
+            "written_to": written_to,
+            "applied": applied,
+            "previous": previous,
+            "changed": changed,
+            "failed": failed,
+            "read_back_differs": differs,
+            "saved": False,
+            "note": "Changes are in session only until catia_save_document.",
+        }
+        return operation_result(
+            tool="catia_set_plm_attributes",
+            ok=True,
+            code="OK" if changed else "NO_CHANGE",
+            message=(
+                f"Set {', '.join(applied)} on {written_to['level']} '{written_to['title']}'"
+                + ("" if changed else " (values were already set; nothing changed)")
+                + ". In session only until catia_save_document."
+            ),
+            data=data,
+            modified=bool(changed),
+            warnings=warnings,
+        )
 
     # ── Part number / EIN ──
 
@@ -418,8 +635,16 @@ class PLMTools:
                     f"V_PartNumber of {target['title']} is now '{value}' (read back; was "
                     f"{current!r}). In session only until catia_save_document."
                 ),
-                data={"part": target, "part_number": value, "previous": current, "method": "SetAttributeValue"},
+                data={
+                    "part": target,
+                    "part_number": value,
+                    "previous": current,
+                    "method": "SetAttributeValue",
+                    "verified_in_session": True,
+                    "verified_after_save": False,
+                },
                 modified=changed,
+                warnings=[EIN_UNVERIFIED_WARNING],
             )
         if current:
             return operation_result(
@@ -447,7 +672,7 @@ class PLMTools:
         for name in names:
             try:
                 app.StartCommand(name)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- optional COM member probe
                 errors[name] = str(e)
                 continue
             issued = name
@@ -481,6 +706,12 @@ class PLMTools:
                 ),
                 data=data,
                 modified=True,
+                warnings=[
+                    (
+                        "The EIN command name and its behaviour are UNVERIFIED on a live "
+                        "site; the number was only read back in the session."
+                    ),
+                ],
             )
         return operation_result(
             tool="catia_assign_part_number",
@@ -499,62 +730,94 @@ class PLMTools:
             warnings=["StartCommand uses English command names; a localized UI may ignore them silently."],
         )
 
-    def _product_tree(self, max_depth: int) -> str:
+    # ── Product tree ──
+
+    def _product_tree(self, max_depth: int, limit: int = 200, offset: int = 0) -> dict[str, Any]:
         self.conn.ensure_connected()
         if self.conn.is_3dx:
             root = self.conn.root_occurrence()
             reference = self.plm.reference_of(root)
-            tree = {
-                "title": self.plm.attribute(reference, "V_Name") if reference is not None else None,
-                "children": self._occurrence_children(root, 1, max_depth),
+            root_info: dict[str, Any] = self.plm.summary(reference) if reference is not None else {}
+            nodes, stats = walk_tree(
+                root, self.plm.child_occurrences, max_depth=max_depth, offset=offset, limit=limit
+            )
+            rows = [self._occurrence_row(node) for node in nodes]
+            platform = "3DEXPERIENCE"
+        else:
+            product = self.conn.get_active_product()
+            root_info = {
+                "name": com_name(product),
+                "part_number": str(safe_get(product, "PartNumber", "")),
             }
-            return json.dumps(tree, indent=2, ensure_ascii=False, default=str)
-        product = self.conn.get_active_product()
-        tree = {
-            "name": com_name(product),
-            "part_number": str(safe_get(product, "PartNumber", "")),
-            "children": self._product_children(product, 1, max_depth),
-        }
-        return json.dumps(tree, indent=2, ensure_ascii=False)
+            nodes, stats = walk_tree(
+                product, _v5_children, max_depth=max_depth, offset=offset, limit=limit
+            )
+            rows = [self._product_row(node) for node in nodes]
+            platform = "V5"
+        warnings: list[str] = []
+        if stats["scan_cap_reached"]:
+            warnings.append(
+                f"The walk stopped after {stats['scanned']} nodes; 'total' is unknown. "
+                "Lower max_depth or page with offset."
+            )
+        return operation_result(
+            tool="catia_get_product_tree",
+            ok=True,
+            code="OK",
+            message=(
+                f"{stats['returned']} node(s) from offset {offset}"
+                + (f" of {stats['total']}" if stats["total"] is not None else "")
+                + f", max depth {max_depth}"
+                + ("; more available (data.next_offset)." if stats["has_more"] else ".")
+            ),
+            data={"platform": platform, "root": root_info, **stats, "nodes": rows},
+            modified=False,
+            warnings=warnings,
+        )
 
-    def _occurrence_children(self, occurrence: Any, depth: int, max_depth: int) -> list[dict[str, Any]]:
-        rows = []
-        for child in self.plm.child_occurrences(occurrence):
-            instance = safe_get(child, "InstanceOccurrenceOf")
-            reference = safe_get(instance, "ReferenceInstanceOf") if instance is not None else None
-            row: dict[str, Any] = {"instance": self.plm.occurrence_name(child)}
-            if reference is not None:
-                row.update(self.plm.attributes(reference, ("V_Name", "PLM_ExternalID", "revision", "current")))
-            grandchildren = self.plm.child_occurrences(child)
-            row["kind"] = "sub-assembly" if grandchildren else "part"
-            if grandchildren and depth < max_depth:
-                row["children"] = self._occurrence_children(child, depth + 1, max_depth)
-            elif grandchildren:
-                row["truncated"] = True
-            rows.append(row)
-        return rows
+    def _node_label(self, node: TreeNode) -> str:
+        if "label" not in node.cache:
+            node.cache["label"] = (
+                self.plm.occurrence_name(node.obj) if self.conn.is_3dx else com_name(node.obj)
+            )
+        return node.cache["label"]
 
-    def _product_children(self, product: Any, depth: int, max_depth: int) -> list[dict[str, Any]]:
-        rows = []
-        try:
-            children = list(iter_items(product.Products))
-        except Exception:
-            return rows
-        for child in children:
-            row: dict[str, Any] = {
-                "name": com_name(child),
-                "part_number": str(safe_get(child, "PartNumber", "")),
-            }
-            try:
-                count = int(child.Products.Count)
-            except Exception:
-                count = 0
-            if count and depth < max_depth:
-                row["children"] = self._product_children(child, depth + 1, max_depth)
-            elif count:
-                row["truncated"] = True
-            rows.append(row)
-        return rows
+    def _node_path(self, node: TreeNode) -> tuple[str, str | None]:
+        parents = [self._node_label(a) for a in node.ancestors()]
+        return "/".join([*parents, self._node_label(node)]), ("/".join(parents) or None)
+
+    def _base_row(self, node: TreeNode) -> dict[str, Any]:
+        path, parent_path = self._node_path(node)
+        return {"index": node.index, "depth": node.depth, "path": path, "parent_path": parent_path}
+
+    def _occurrence_row(self, node: TreeNode) -> dict[str, Any]:
+        row = self._base_row(node)
+        row["instance"] = self._node_label(node)
+        reference = self.plm.occurrence_reference(node.obj)
+        if reference is not None:
+            summary = self.plm.summary(reference)
+            for key in ("title", "name", "revision", "maturity", "physical_id"):
+                if key in summary:
+                    row[key] = summary[key]
+        row["kind"] = "sub-assembly" if node.child_count else "part"
+        row["child_count"] = node.child_count
+        row["depth_truncated"] = node.depth_truncated
+        return row
+
+    def _product_row(self, node: TreeNode) -> dict[str, Any]:
+        row = self._base_row(node)
+        row["name"] = self._node_label(node)
+        row["part_number"] = str(safe_get(node.obj, "PartNumber", ""))
+        row["child_count"] = node.child_count
+        row["depth_truncated"] = node.depth_truncated
+        return row
+
+
+def _v5_children(product: Any) -> list[Any]:
+    try:
+        return list(iter_items(product.Products))
+    except Exception:  # noqa: BLE001 -- optional COM member probe
+        return []
 
 
 def _text(value: Any) -> str:

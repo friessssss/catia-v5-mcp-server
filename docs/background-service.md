@@ -132,11 +132,14 @@ shortcut: `catia-mcpw serve`).
 ## Health, logs and versions
 
 - `http://127.0.0.1:8765/health` returns JSON: `service` (`catia-mcp`),
+  `status` (the session health: `healthy`, `blocked`, `unknown` or
+  `disconnected`; it was `ok` before 0.4.0) with the details in `health`,
   `version`, `commit` (the git commit installed, when installed from git),
-  `pid`, `uptime_s`, `tools`, `calls`, `busy` (the tool currently running and
-  for how long), `catia` (`connected`, `platform`, `caption`), `scripts`,
-  `toolset` and `log`. It never touches COM, so it answers even while CATIA
-  is blocked.
+  `pid`, `uptime_s`, `tools`, `tools_listed`, `calls`, `busy` (the tool
+  currently running and for how long), `queued`, `catia` (`connected`,
+  `platform`, `caption`), `scripts`, `toolset`, `platform` (web-services
+  client: `configured`, `logged_in`, `readonly`; no secrets), `mock` and
+  `log`. It never touches COM, so it answers even while CATIA is blocked.
 - Log: `%LOCALAPPDATA%\catia-mcp\catia_mcp.log` (rotated at 5 MB, 3 kept).
   Every tool call, result code and traceback is there. Stray console output
   of a windowless process goes to `stdio.log` next to it.
@@ -164,9 +167,17 @@ All COM calls run on one worker thread, one at a time.
   returns `CATIA_TIMEOUT` to the client. The COM call itself cannot be
   cancelled; it keeps running in CATIA and may still complete, so inspect
   the model before repeating a write.
+- `CATIA_MCP_QUEUE_TIMEOUT` (default 60 s): a call still waiting in the queue
+  after this is cancelled and returns `CALL_CANCELLED_NOT_STARTED`
+  (`effects.modified=false`). It never runs later.
 - `CATIA_MCP_BUSY_GRACE` (default 30 s): while the worker has been stuck on
   one call for longer than this, new calls fail at once with `CATIA_BUSY`
   (`effects.modified=false`) instead of queueing behind it.
+- After a write timed out the session health is `unknown` (or `blocked` when
+  a dialog is open): modifying tools are refused until a read such as
+  `catia_status` succeeds. `catia_get_ui_state` and `catia_dismiss_dialog`
+  do not use COM and work meanwhile. Details:
+  [server-runtime.md](server-runtime.md#session-health).
 - Both errors name the open CATIA dialog windows when they can find them
   (a modal dialog is the usual cause). Close the dialog in CATIA; the stuck
   call then finishes and the service carries on.
@@ -201,7 +212,16 @@ so the service picks them up.
 | `CATIA_MCP_ALLOW_SCRIPTS` | see above | `1`/`0` forces the script tools on/off |
 | `CATIA_MCP_PLATFORM` | auto | `v5` or `3dx` to skip detection |
 | `CATIA_MCP_DEFAULT_PLM_TYPE` | auto | 3DEXPERIENCE: `3DShape` to skip the 3D Part attempt in `catia_new_part` |
-| `CATIA_MCP_TOOLSET` | full | `core`: list only the Fusion-style core tools (the rest stay callable by name) |
+| `CATIA_MCP_QUEUE_TIMEOUT` | 60 | Seconds a call may wait in the queue before it is cancelled (`CALL_CANCELLED_NOT_STARTED`) |
+| `CATIA_MCP_GUARD_TTL` | 2 | Seconds the write target (owner, maturity) is cached; `0` reads it on every write |
+| `CATIA_MCP_TOOLSET` | core | What `tools/list` returns: `core`, `standard` or `full`. Every tool stays callable by name and through `catia_batch`; `catia_find_tools` searches all of them. **Changed in 0.4.0** (was `full`) |
+| `CATIA_MCP_SCRIPT_BUDGET_S` | 120 | Cooperative time budget of a `catia_run_python` script (`0` = off) |
+| `CATIA_MCP_DIALOG_ALLOW` | none | Extra dialog buttons `catia_dismiss_dialog` may press: `title regex=Button;...`. Save / Yes / No / Delete / Overwrite and the like can never be allowed |
+| `CATIA_MCP_UNDO_COMMAND`, `CATIA_MCP_REDO_COMMAND` | `Undo`, `Redo` | Command names for a localized CATIA |
+| `CATIA_MCP_EXE_NAMES` | none | Extra CATIA executable names for the dialog probe |
+| `CATIA_MCP_CATTEXTPROPERTY` | none | Adds to or corrects individual `CatTextProperty` members (JSON or `catBold=1,...`); every member it does not name still comes from the type library, or from the numeric scan when the library cannot be read |
+| `CATIA_MCP_MOCK` | off | `1`: serve the offline mock session instead of CATIA (development only) |
+| `CATIA_MCP_3DX_*` | none | Platform web services: see [platform.md](platform.md) |
 | `CATIA_MCP_HOME` | `%LOCALAPPDATA%\catia-mcp` | State and log directory |
 | `CATIA_MCP_TOKEN` | none | Bearer token (required when listening beyond loopback) |
 

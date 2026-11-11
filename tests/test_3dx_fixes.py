@@ -25,7 +25,7 @@ from catia_mcp.tools.drawing import DraftingTools
 from catia_mcp.tools.measurement import MeasurementTools
 from tests.fakes import App3DX, Coll, NewService, PLMObject
 
-# Text of the live R428 SP6 refusal (smoke_report_before_fixes.json).
+# Text of the live R428 SP6 refusal (first live smoke run).
 FIELD_REFUSAL = (
     "(-2147352567, 'Exception occurred.', (0, None, 'ExecuteScript(Evaluate, "
     "MemoryMacro, catia_mcp_obj)\\nExecution error\\n(The scripting engine for "
@@ -205,9 +205,9 @@ def test_execution_error_from_the_script_engine_counts_as_refusal():
 
     live = Exception(
         -2147352567, "Exception occurred.",
-        (0, None, "ExecuteScript(Evaluate, MemoryMacro, catia_mcp_obj)\nExecution error\n"
-         "(The scripting engine for CATScript has reported the following error:\n\n"
-         "Description: Unspecified error\nLine: 3\n)", None, 0, -2147467259), None,
+        (0, None, ("ExecuteScript(Evaluate, MemoryMacro, catia_mcp_obj)\nExecution error\n"
+                   "(The scripting engine for CATScript has reported the following error:\n\n"
+                   "Description: Unspecified error\nLine: 3\n)"), None, 0, -2147467259), None,
     )
     assert catia_refused(live)
     assert not catia_refused(Exception("Execution error: Syntax error on line 2"))
@@ -299,7 +299,7 @@ def _inertia_tools(monkeypatch, cog_fails: bool):
 
 
 def test_get_inertia_reports_cog_in_mm_and_precise_matrix(monkeypatch):
-    result = json.loads(_inertia_tools(monkeypatch, cog_fails=False)._get_inertia())
+    result = _inertia_tools(monkeypatch, cog_fails=False)._get_inertia()["data"]
     assert result["inertia_cog_mm"] == {"x": 50.0, "y": 30.0, "z": 20.0}
     assert "agrees" in result["inertia_cog_unit_basis"]
     assert result["inertia_matrix_kg_m2"][0][0] == 0.000812346
@@ -308,7 +308,7 @@ def test_get_inertia_reports_cog_in_mm_and_precise_matrix(monkeypatch):
 
 
 def test_get_inertia_falls_back_to_the_inertia_cog_when_the_measurable_fails(monkeypatch):
-    result = json.loads(_inertia_tools(monkeypatch, cog_fails=True)._get_inertia())
+    result = _inertia_tools(monkeypatch, cog_fails=True)._get_inertia()["data"]
     assert result["center_of_gravity_mm"] == {"x": 50.0, "y": 30.0, "z": 20.0}
     assert result["center_of_gravity_source"].startswith("InertiaService")
     assert "GetCOG" in result["center_of_gravity_measurable_error"]
@@ -491,7 +491,7 @@ def test_malformed_inertia_cog_keeps_the_matrix(monkeypatch):
     monkeypatch.setattr(
         tools.measure, "inertia", lambda p, b: {"mass_kg": 1.0, "matrix": [1e-4] * 9, "cog_raw": ["x"]}
     )
-    result = json.loads(tools._get_inertia())
+    result = tools._get_inertia()["data"]
     assert result["inertia_matrix_kg_m2"][0][0] == 0.0001
     assert result["inertia_cog_mm"].startswith("unavailable")
 

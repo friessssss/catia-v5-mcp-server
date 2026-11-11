@@ -13,8 +13,19 @@ venv/
 GSD_SmokeTest*.CATPart
 gsd_smoke_test.jpg
 
-# Live smoke test reports
-smoke_report.json
+# Reports of live sessions (smoke test, probes, benchmark): they describe a
+# company session and this repository is public.
+smoke_report*.json
+probe_3dx*.json
+probe_drawing_text*.json
+bench_latency*.json
+
+# Screenshots dropped in the repository root. A drawing screenshot shows the
+# site's title block; a reviewed picture is added with `git add -f` and listed
+# in tests/test_no_company_data.py.
+/*.png
+/*.jpg
+/*.jpeg
 
 # Field reports from live sessions hold company data: keep them local.
 docs/field-reports/

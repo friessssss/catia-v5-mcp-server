@@ -16,8 +16,16 @@ catia_list_documents): the call is refused when the active editor shows
 something else.
 
 Content created in this session and not yet saved has no owner or maturity
-yet; it counts as the user's own. When the attributes cannot be read at all
-(V5 files, an unexpected object), only the target_id check applies.
+yet; it counts as the user's own. On V5 (files, no PLM attributes) only the
+target_id check applies.
+
+On 3DEXPERIENCE a target is UNREADABLE when not one PLM attribute could be
+read and at least one read failed with an error (or there was no object to
+read at all): its owner and maturity are then unknown, not absent, and the
+write is refused unless allow_protected_write is given. An attribute that
+is merely absent (the object has no GetAttributeValue, or the read returns
+nothing) does not make a target unreadable, so new unsaved content, whose
+id and title read fine, stays writable.
 """
 
 from __future__ import annotations
@@ -25,10 +33,11 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from typing import Any
 
 from catia_mcp.automation import resolves, safe_get
-from catia_mcp.errors import CATIAToolError
+from catia_mcp.errors import TargetMismatch, WriteProtected
 
 logger = logging.getLogger("catia_mcp.guard")
 
@@ -49,6 +58,7 @@ EXEMPT = frozenset(
         "catia_close_document",  # guarded by the server when save=true
         "catia_export",  # writes a file, never the model or the database
         "catia_drawing_print",  # prints sheets to files; the drawing is unchanged
+        "catia_drawing_export_pdf",  # writes a PDF file; the drawing is unchanged
         "catia_set_view",
         "catia_fit_all",
         "catia_screenshot",
@@ -76,18 +86,16 @@ GUARD_SCHEMA = {
 }
 
 
-class WriteProtected(CATIAToolError):
-    code = "WRITE_PROTECTED"
-
-
-class TargetMismatch(CATIAToolError):
-    code = "TARGET_MISMATCH"
-
-
 def _login_file() -> Any:
     from catia_mcp.paths import state_dir
 
     return state_dir() / "plm_login.txt"
+
+
+# Learned login, cached per file path: the guard runs before every write and
+# must not read the disk each time.
+_LOGIN_TTL_S = 60.0
+_login_cache: dict[str, tuple[float, str]] = {}
 
 
 def learn_login(owner: str | None) -> None:
@@ -95,10 +103,29 @@ def learn_login(owner: str | None) -> None:
     just created: it can differ from the Windows user name."""
     if not owner:
         return
+    path = _login_file()
     try:
-        _login_file().write_text(owner.strip(), encoding="utf-8")
+        path.write_text(owner.strip(), encoding="utf-8")
     except OSError:
         pass
+    _login_cache.pop(str(path), None)
+
+
+def _learned_login() -> str:
+    path = _login_file()
+    key = str(path)
+    cached = _login_cache.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _LOGIN_TTL_S:
+        return cached[1]
+    try:
+        learned = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        learned = ""
+    if len(_login_cache) > 64:
+        _login_cache.clear()
+    _login_cache[key] = (now, learned)
+    return learned
 
 
 def current_user() -> str:
@@ -108,10 +135,7 @@ def current_user() -> str:
     explicit = os.environ.get("CATIA_MCP_USER")
     if explicit:
         return explicit.strip()
-    try:
-        learned = _login_file().read_text(encoding="utf-8").strip()
-    except OSError:
-        learned = ""
+    learned = _learned_login()
     return (learned or os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
 
 
@@ -125,19 +149,47 @@ def same_user(owner: str, user: str) -> bool:
     return core(owner) == core(user)
 
 
-def _attr(entity: Any, name: str) -> str | None:
+def _read_attr(entity: Any, name: str) -> tuple[str | None, bool]:
+    """(value, failed). `failed` is True when the read itself raised an
+    error: the attribute is then unknown, not absent. An object without
+    GetAttributeValue (not a PLM entity) is absent, not failed."""
     try:
-        value = entity.GetAttributeValue(name)
-    except Exception:  # noqa: BLE001 -- absent on unsaved / non-PLM objects
-        return None
+        reader = entity.GetAttributeValue
+    except AttributeError:
+        return None, False
+    except Exception:  # noqa: BLE001 -- reported through `failed`
+        return None, True
+    try:
+        value = reader(name)
+    except Exception:  # noqa: BLE001 -- reported through `failed`
+        return None, True
     text = str(value).strip() if value is not None else ""
-    return text or None
+    return text or None, False
+
+
+def _attr(entity: Any, name: str) -> str | None:
+    return _read_attr(entity, name)[0]
+
+
+_TARGET_ATTRIBUTES = (
+    ("id", "PLM_ExternalID"),
+    ("title", "V_Name"),
+    ("owner", "owner"),
+    ("state", "current"),
+)
+
+
+def _guard_editor(conn: Any) -> Any:
+    """The active editor, read so that a failure is not mistaken for
+    "nothing open" (CATIAConnection.editor_for_guard)."""
+    reader = getattr(conn, "editor_for_guard", None)
+    return reader() if callable(reader) else conn.active_editor
 
 
 def _plm_candidates(conn: Any) -> tuple[Any, list[Any]]:
     """(active editor object, PLM entities that may carry its metadata, the
     product root reference first)."""
-    editor = conn.active_editor
+    editor = _guard_editor(conn)
     obj = safe_get(editor, "ActiveObject")
     candidates: list[Any] = []
     for service in ("PLMProductService", "PLMProductContext"):
@@ -167,12 +219,14 @@ def active_target(conn: Any, entity: Any = None) -> dict[str, Any]:
     that writes into another editor than the active one (a drawing found by
     title) passes that object's PLM `entity`."""
     if entity is not None:
-        info = {
-            "id": _attr(entity, "PLM_ExternalID"),
-            "title": _attr(entity, "V_Name") or str(safe_get(entity, "Name", "") or "") or None,
-            "owner": _attr(entity, "owner"),
-            "state": _attr(entity, "current"),
-        }
+        info: dict[str, Any] = {}
+        failures = 0
+        for key, attribute in _TARGET_ATTRIBUTES:
+            info[key], failed = _read_attr(entity, attribute)
+            failures += failed
+        if getattr(conn, "is_3dx", False) and failures and not any(info.values()):
+            info["unreadable"] = True
+        info["title"] = info["title"] or str(safe_get(entity, "Name", "") or "") or None
         return info
     if not conn.is_3dx:
         doc = safe_get(conn.app, "ActiveDocument")
@@ -183,23 +237,94 @@ def active_target(conn: Any, entity: Any = None) -> dict[str, Any]:
             "state": None,
         }
     obj, candidates = _plm_candidates(conn)
-    info: dict[str, Any] = {"title": None, "id": None, "owner": None, "state": None}
+    info = {"title": None, "id": None, "owner": None, "state": None}
+    failures = 0
     for candidate in candidates:
-        values = {
-            "id": _attr(candidate, "PLM_ExternalID"),
-            "title": _attr(candidate, "V_Name"),
-            "owner": _attr(candidate, "owner"),
-            "state": _attr(candidate, "current"),
-        }
-        for key, value in values.items():
+        for key, attribute in _TARGET_ATTRIBUTES:
+            value, failed = _read_attr(candidate, attribute)
+            failures += failed
             if info[key] is None and value is not None:
                 info[key] = value
         if info["id"] and info["owner"] and info["state"]:
             break
+    if not candidates or (failures and not any(info.values())):
+        # Nothing to read, or every read that was answered failed: owner
+        # and maturity are unknown, which is not the same as absent.
+        info["unreadable"] = True
+    elif failures and not (info["owner"] or info["state"]):
+        logger.warning(
+            "Write guard: %d attribute read(s) failed on '%s'; owner and maturity "
+            "were not read, the object is treated as new unsaved content",
+            failures, info["id"] or info["title"],
+        )
     if info["title"] is None:
         info["title"] = str(safe_get(obj, "Name", "") or "") or None
     info["caption"] = str(safe_get(safe_get(conn.app, "ActiveWindow"), "Caption", "") or "") or None
     return info
+
+
+def target_identity(conn: Any) -> tuple | None:
+    """Cheap identity of what the active 3DEXPERIENCE editor shows: the
+    connection generation, the active window's caption (unique per window)
+    and the in-work object's name. Three COM reads instead of the dozen or
+    more active_target() makes. None when it cannot be read."""
+    try:
+        caption = str(conn.app.ActiveWindow.Caption)
+        obj = conn.app.ActiveEditor.ActiveObject
+        name = str(safe_get(obj, "Name", "") or "")
+    except Exception:  # noqa: BLE001 -- no window / editor: do not cache
+        return None
+    return (getattr(conn, "generation", 0), caption, name)
+
+
+def cacheable(target: dict[str, Any]) -> bool:
+    """An unreadable target, or one of which nothing is known, is read
+    again next time: a failed read must not be remembered as "no owner"."""
+    if target.get("unreadable"):
+        return False
+    return any(target.get(key) for key in ("id", "owner", "state"))
+
+
+class TargetCache:
+    """active_target() per (connection generation, active editor identity)
+    with a short TTL. A different window in front changes the identity, so
+    a hand-made window switch is seen at once; the TTL bounds how long an
+    owner or maturity change made in the same window can go unnoticed.
+    V5 targets are never cached (two plain reads, field-validated path)."""
+
+    def __init__(self, ttl_s: float = 2.0) -> None:
+        self.ttl_s = ttl_s
+        self._key: tuple | None = None
+        self._at = 0.0
+        self._target: dict[str, Any] | None = None
+        self.hits = 0
+        self.reads = 0
+
+    def invalidate(self) -> None:
+        self._key = None
+        self._target = None
+
+    def get(self, conn: Any) -> dict[str, Any]:
+        if not getattr(conn, "is_3dx", False) or self.ttl_s <= 0:
+            self.reads += 1
+            return active_target(conn)
+        key = target_identity(conn)
+        now = time.monotonic()
+        if (
+            key is not None
+            and key == self._key
+            and self._target is not None
+            and now - self._at < self.ttl_s
+        ):
+            self.hits += 1
+            return dict(self._target)
+        self.reads += 1
+        target = active_target(conn)
+        if key is not None and cacheable(target):
+            self._key, self._at, self._target = key, now, dict(target)
+        else:
+            self.invalidate()
+        return target
 
 
 # Window captions carry the revision and window number after the title
@@ -253,6 +378,14 @@ def check(
         )
     if override:
         return target
+    if target.get("unreadable"):
+        raise WriteProtected(
+            f"{tool} was not run: the owner and maturity of '{shown}' could not be "
+            "read (the object it would modify could not be identified), so it may "
+            "belong to someone else or be released. Nothing was changed. Check "
+            "catia_status; pass allow_protected_write=true only if the user explicitly "
+            "asked to modify what is in front."
+        )
     owner = target["owner"]
     user = current_user()
     if owner and user and not same_user(owner, user):
@@ -288,3 +421,4 @@ def risky_calls(code: str) -> list[str]:
         if name not in seen:
             seen.append(name)
     return seen
+

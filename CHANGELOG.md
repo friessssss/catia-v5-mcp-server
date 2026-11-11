@@ -2,6 +2,342 @@
 
 All notable changes to this project are documented here.
 
+## [0.4.0] — Unreleased (NOT validated on live CATIA)
+
+An overhaul of the runtime, the agent loop and most tool modules, plus a
+new 3DEXPERIENCE web-services layer. **Everything in this entry was built
+and tested offline** (COM doubles, an HTTP fake, an in-memory mock session):
+none of it has been run on live 3DEXPERIENCE or V5 yet. The live checklist is
+docs/TESTING-3DX.md; the unvalidated assumptions are listed at the end of
+this entry. 198 tools are registered (147 in 0.3.0); 39 are listed by default.
+
+### Changed (breaking)
+- **Default toolset is `core`.** `tools/list` returns 39 tools instead of
+  all of them. Every tool stays callable by name; `catia_find_tools` searches
+  all 198 and `catia_batch` runs several in one call. Set
+  `CATIA_MCP_TOOLSET=standard` (129) or `full` (198) for the old behaviour.
+- **Structured results.** Every result has a `structuredContent` envelope
+  (`ok`, `code`, `message`, `data`, `effects.modified`, `warnings`,
+  `diagnostics` with timing, `recovery`). Most tools now put their data in
+  `data` instead of returning prose or a bare JSON string.
+- **Unknown arguments are rejected** with `INVALID_ARGUMENT` naming the valid
+  ones (they were silently ignored). Guard arguments (`target_id`,
+  `allow_protected_write`) exist only on guarded tools.
+- **`/health`**: `status` is the session health (`healthy`, `blocked`,
+  `unknown`, `disconnected`) instead of `ok`; new `health`, `queued`,
+  `tools_listed`, `platform` and `mock` fields.
+- **Error codes**: `FEATURE_UPDATE_FAILED` is now `UPDATE_FAILED` everywhere.
+  Python-object `AttributeError` and any `TypeError` map to `INTERNAL_ERROR`
+  (were `UNSUPPORTED_CAPABILITY` / `COM_ERROR`).
+- **`catia_close_document`** refuses with `UNSAVED_CHANGES` unless the
+  document is known clean (V5 only) or `save=true` / `discard_changes=true`
+  is passed. On 3DEXPERIENCE one of the two is always required.
+- **`catia_open_document`** is V5 only; on 3DEXPERIENCE it fails with
+  `UNSUPPORTED_CAPABILITY` and points to `catia_open_from_database`.
+- **Assembly**: the V5 coincidence / offset / angle constraint tools require
+  `element1` / `element2` (the old calls built a constraint between two
+  products with the wrong type code). On 3DEXPERIENCE the constraint tools
+  and `catia_add_component` fail typed before any COM call.
+  `catia_get_product_tree` returns flat paged rows instead of a nested tree;
+  `catia_list_components` and `catia_list_documents` have new row shapes.
+- **Topology**: `catia_list_faces` / `catia_list_edges` return an envelope
+  with `data.cells` (token, geometry) instead of a list of index / name.
+- **Sketcher**: rectangles share corner points and get H/V constraints;
+  `catia_sketch_get_geometry` reports `type` as a name (`geometric_type` is
+  the raw enum).
+- **Measurement**: `catia_get_bounding_box` `data.method` is a code (the
+  prose moved to `method_note`).
+- **GSD**: without `catia_gsd_set_active_geoset`, elements go to a `GSD_Set`
+  geometrical set (created if absent), not to the part's first set.
+- **Drawings**: `catia_drawing_set_dimension_text` keeps omitted parts (`""`
+  clears); `catia_drawing_edit_text`, `catia_drawing_set_table_cell` and
+  `catia_drawing_link_attribute` refuse with `UNSUPPORTED_CAPABILITY` when the
+  formatting cannot be read, unless `preserve_format=false`;
+  `catia_drawing_add_table` rejects cells or widths that do not fit.
+- **Patterns**: a 1x1 rectangular pattern and a circular pattern of 1 are
+  `INVALID_ARGUMENT`. A shell face CATIA refuses rolls the shell back.
+- `catia_fit_all` and `catia_drawing_list_dimensions` are no longer annotated
+  read-only. `refresh_display()` no longer reframes the view.
+
+### Added
+- **Runtime** (docs/server-runtime.md): a CATIA work queue on one STA worker
+  with `CATIA_MCP_QUEUE_TIMEOUT` (a queued call that times out or is
+  cancelled never runs: `CALL_CANCELLED_NOT_STARTED`); session health (a
+  timed-out write latches `unknown` / `blocked` and writes are refused with
+  `SESSION_STATE_UNKNOWN` / `MODAL_DIALOG_BLOCKED` until a read succeeds);
+  a separate pool for tools that do not use COM; one liveness probe per
+  call; a cached write target (`CATIA_MCP_GUARD_TTL`); the write guard fails
+  closed on 3DEXPERIENCE when the target cannot be read; `operation_id` and
+  timing on every result.
+- **`catia_find_tools`** and **`catia_batch`** (ordered steps in one call,
+  each validated, health-gated and guarded; `BATCH_STEP_FAILED` /
+  `BATCH_PARTIAL`).
+- **Perception**: `catia_get_model_state` (tree, bodies, volumes, sketches,
+  parameters, update status, fingerprint); `catia_get_ui_state` and
+  `catia_dismiss_dialog` (Win32 only, work while CATIA is blocked; only a
+  sole OK, Close, Cancel and `CATIA_MCP_DIALOG_ALLOW` pairs can be pressed,
+  never Save / Yes / No / Delete); `catia_undo` / `catia_redo` verified by
+  fingerprint (`NO_EFFECT` instead of a claimed success); `catia_status`
+  with dirty flag, dialogs and session health; `catia_screenshot` with
+  `width` / `height`, `mode=window` and camera restore; `catia_guide`;
+  saved scripts (`catia_script_save` / `list` / `load` / `delete`);
+  `catia_run_python` with `script_name`, `args`, `update`,
+  `screenshot_after`, a post-run model diff and a cooperative time budget;
+  API-reference index built in the background (`INDEX_BUILDING`).
+- **Topology tokens** (`catia_mcp/topology.py`): faces, edges and vertices
+  listed with an opaque token and geometric descriptors, filters, and
+  `rebind="by_descriptor"`. A token of a changed solid is refused with
+  `STALE_TOPOLOGY_TOKEN` before anything is created. Accepted by Part
+  Design, measurement, sketch supports and operations, and GSD references.
+- **Part Design**: geometry-effect postconditions on every feature
+  (`FEATURE_NO_EFFECT`, `WRONG_GEOMETRY_EFFECT`, volumes in `data.effects`);
+  failed updates remove the rejected feature (`UPDATE_FAILED`);
+  `catia_list_vertices`, `catia_edit_feature`, `catia_set_in_work_object`,
+  `catia_reorder_feature` (gated cut/paste), `catia_thread`,
+  `catia_translate_body`, `catia_rotate_body`, `catia_copy_body`; pad /
+  pocket limit types, second limit and thin; variable and face-face fillets;
+  multi-edge fillet / chamfer.
+- **Sketcher**: `catia_sketch_draw` (create, draw entities, constrain,
+  close in one call), `catia_sketch_operation` (project, intersect, corner,
+  offset, mirror, trim), `catia_open_sketch`; element ids; 16 constraint
+  types addressed by id; the open sketch is bound to its part
+  (`ACTIVE_DOCUMENT_CHANGED`).
+- **Measurement and knowledge**: `catia_measure_between` (distance and
+  angle), `catia_set_parameters` (all-or-nothing), `catia_delete_parameter`;
+  parameter edits read back, refuse formula-driven parameters
+  (`PARAMETER_DRIVEN`) and revert on a failed update; exact bounding box
+  through measure extremes on 3DEXPERIENCE with a checked fallback.
+- **GSD**: plane through point + normal, plane at angle, line
+  point-direction, offset curve, boundary, extrapolate; thick / close
+  surface judged by volume; the in-work object is restored after every
+  element.
+- **Assembly, documents, PLM over COM**: `catia_remove_component`,
+  `catia_check_interference` (V5 clash service; labelled bounding-box
+  pre-check `PRECHECK_ONLY` elsewhere), absolute placement by matrix with
+  read-back, open / insert by `plm_external_id` or `physical_id`, search
+  paging, save preview naming loaded children.
+- **Drawings**: a text layer (`catia_mcp/drawing_text.py`) that snapshots
+  and replays character formatting around content writes, with 1-based
+  ranges; `catia_drawing_format_text`, `catia_drawing_set_view`,
+  `catia_drawing_update`, `catia_drawing_add_isometric_view`, sheet add /
+  activate / rename / delete, `catia_drawing_export_pdf`;
+  `catia_drawing_read` returns formatting runs; write tools take `sheet`.
+- **3DEXPERIENCE platform web services** (`catia_mcp/platform/`, ten
+  `catia_platform_*` tools, docs/platform.md): search, item attributes,
+  structure expand, BOM with CSV export, representations, derived outputs,
+  configurations and a raw request tool, over HTTPS without CATIA. Read-only
+  unless `CATIA_MCP_3DX_READONLY=0`. `catia-mcp platform-login` /
+  `platform-logout` keep the password in the Windows Credential Manager;
+  secrets are scrubbed from logs, errors and results.
+- **Mock mode**: `CATIA_MCP_MOCK=1` serves an in-memory 3DEXPERIENCE session
+  (part, sketch, pad, pocket, model state, drawing texts) on any OS; every
+  result is labelled `MOCK_SESSION` and `/health` reports `mock: true`.
+  The platform tools and the Win32 window tools are refused in mock mode.
+- Scripts: `scripts/probe_drawing_text.py`, `scripts/bench_latency.py`;
+  `live_smoke_test.py` and `probe_3dx.py` scrub their reports by default and
+  cover the new tools. The smoke report scrubs each whole tool output before
+  cutting it to 4000 characters (a cut JSON document used to skip the
+  title / owner / id pass), replaces what drawing tools read back (texts,
+  table cells, title block, revision table, notes, BOM) by its length,
+  recognises tenant ids with any one-to-three-letter prefix, and reports
+  `unparsed_outputs`. `probe_3dx.py` masks a title wherever it sits under a
+  title key (the active object's title was kept before) and wherever an
+  error text, a traceback or the caption quotes it. Both stay best effort.
+- `live_smoke_test.py --mock` never runs the platform checks (SKIP rows):
+  with platform variables in the shell, the offline self-test used to attempt
+  a real login. The test suite removes `CATIA_MCP_3DX_*` / `X3D_*` for every
+  test.
+- `tests/test_no_company_data.py`: a gate over every tracked and new file
+  for shapes of site data (tenant and PLM ids, user directories, site type
+  prefixes, tenant hosts, e-mail addresses), report files and unreviewed
+  pictures.
+- Environment: `CATIA_MCP_QUEUE_TIMEOUT`, `CATIA_MCP_GUARD_TTL`,
+  `CATIA_MCP_SCRIPT_BUDGET_S`, `CATIA_MCP_DIALOG_ALLOW`,
+  `CATIA_MCP_UNDO_COMMAND`, `CATIA_MCP_REDO_COMMAND`, `CATIA_MCP_EXE_NAMES`,
+  `CATIA_MCP_CATTEXTPROPERTY`, `CATIA_MCP_MOCK`, `CATIA_MCP_3DX_*`.
+
+### Fixed
+- `catia_drawing_edit_text` no longer wipes character formatting (frames,
+  bold, colour on a substring) when it changes the content.
+- The default profile of a feature is the sketch closed last, by name, not
+  `Sketches.Item(Count)`.
+- A sketch left open in one document is closed before another document is
+  used, and never becomes the default profile there.
+- Topology searches restore the user's selection.
+- `catia_run_python` no longer treats `print()` as a write.
+
+### Removed
+- `smoke_report_before_fixes.json` and the drawing screenshots in the
+  repository root (`y145_*`, `bezel_drawing.png`, `test_part_drawing*`):
+  they came from a company session and showed its identifiers and title
+  block. `.gitignore` now ignores `smoke_report*.json`, the probe and
+  benchmark reports and root-level `*.png` / `*.jpg`. **They remain in the
+  history of earlier commits**; whether to rewrite that history is an open
+  decision for the maintainer.
+
+### Review round (behaviour after the review fixes)
+These replace what the sections above say where they differ.
+- **`CATIA_BUSY` has three meanings**, told apart by `data.call_state`:
+  `not_queued` (the worker was busy; the call never started) and `rejected`
+  (CATIA refused a read, or a call before the tool ran) carry
+  `effects.modified=false`; `interrupted` (CATIA refused a COM call partway
+  through a write) carries `modified=null` and latches the session
+  `unknown` / `blocked` like a timeout. Do not repeat an interrupted write
+  without re-reading the model.
+- **Session health**: a voluntary `catia_disconnect` no longer ends a
+  `blocked` / `unknown` session (only a CATIA that went away does).
+  `catia_run_python` and a read step of the batch that timed out never
+  restore health; the remaining steps of a timed-out batch are reported
+  `CALL_CANCELLED_NOT_STARTED`.
+- **Write guard**: an unreadable 3DEXPERIENCE target is refused
+  (`WRITE_PROTECTED`) instead of being treated as new content, and
+  `catia_status` can show `write_target.unreadable`. New unsaved content
+  (id or title readable, no owner, no maturity) stays writable. Inside a
+  `catia_batch` the target is read again whenever another window comes to
+  the front between steps. A nested assembly write is checked against the
+  sub-assembly it edits; `target_id` may name that sub-assembly or the
+  active root.
+- **`SystemExit` / `KeyboardInterrupt`** raised by a tool or a script never
+  stop the server: `SCRIPT_ERROR` for a script (with its output and the
+  fingerprint-based `modified`), `INTERNAL_ERROR` for any other tool. New
+  `com_thread.CallAborted` carries such an exception to the waiter.
+- **`catia_run_python` read-only detection is a static allowlist**: reads,
+  getters spelled the CATIA way, pure builtins and the script's own
+  containers. Anything else (attribute assignment, other method calls,
+  imports, `def`, naming `SystemExit`) is guarded, fingerprinted and never
+  reported `modified=false` unseen. A script judged read-only that changed
+  the model (`effects.modified=true` or `data.read_only_contradicted`)
+  invalidates topology tokens like a writing script.
+- **`catia_undo` / `catia_redo`** return `changed=null`, `verified=false`
+  when no change was seen but the fingerprint could not have seen it, with
+  `steps_unverified` and `fingerprint_blind_to`. `model_state.fingerprint()`
+  returns a `blind_to` key and now covers drawing text, dimension and table
+  content.
+- **`catia_dismiss_dialog`** presses OK only when it can be shown to be the
+  only choice, and returns `INVALID_STATE` for a dialog that waits on
+  another one.
+- **Mock mode** (`CATIA_MCP_MOCK`, or a mock Application installed on the
+  connection): `catia_status`, `catia_diagnose`, `catia_screenshot`
+  `mode="window"`, `catia_get_ui_state`, `catia_dismiss_dialog` and the
+  timeout / busy hints never inspect real CATIA windows, and every
+  `catia_platform_*` tool is refused with `UNSUPPORTED_CAPABILITY` (the
+  mock replaces CATIA only; the platform client would reach the real
+  tenant).
+- **Part Design**: `UPDATE_FAILED` no longer always means "removed from the
+  tree". `data.removed` is true / false / null from a read-back;
+  sketch-based features add `data.sketch` and `data.sketch_kept`; a rejected
+  `catia_boolean` is kept in the tree (`data.removed=false`) until the
+  rollback is validated live. A profile feature on a sketch of another body
+  is built, measured and reported in that body, with a warning. V5 face
+  listings can carry the warning "no straight edge was available to confirm
+  the unit".
+- **GSD**: `catia_gsd_extract` resolves tokens and indexed names
+  (`Face.3`) through the topology resolver and reports its warnings (an
+  index that was never listed).
+- **Sketcher**: arc entities of `catia_sketch_draw` report `start_mm` /
+  `end_mm` in the caller's sense, with `reversed`, `ccw_start_mm` and
+  `ccw_end_mm` for a clockwise arc. A refused rectangle dimension returns
+  `ok=false`, `CONSTRAINT_FAILED` with `data.failed_dimensions` instead of
+  raising; `catia_sketch_rectangle` / `catia_sketch_centered_rectangle` fail
+  with `CONSTRAINT_FAILED` (was `COM_ERROR`) and error data. Composite
+  entities can report `connected: false` with `unconnected_ends`.
+- **Drawing text**: a preserving write scans the whole text, up to 4000
+  characters, and refuses a longer one (it used to scan 400). New keys:
+  `content.truncated`, `content.unreadable`, `content.inherited`,
+  `cells[].unreadable`, `cells[].inherited` and the format `unreadable`.
+  Inserted or appended characters no longer inherit a frame.
+  `CATIA_MCP_CATTEXTPROPERTY` adds to or corrects single `CatTextProperty`
+  members; the rest still come from the type library or the numeric scan.
+- **Assembly, documents, PLM**: `catia_move_component` /
+  `catia_remove_component` need `allow_nested=true` for an instance inside a
+  sub-assembly. `catia_insert_existing_component`: new `allow_unverified`,
+  `data.revision_verified`, `data.source_was_already_open`; it never closes
+  a window it did not open and refuses self-insertion.
+  `catia_open_from_database`: `data.revision_verified`; another revision
+  than the one asked for is never opened (`OBJECT_NOT_FOUND`); a physical id
+  that cannot be read back needs a filtering control search.
+  `catia_close_document` on a V5 product refuses, or reports, other unsaved
+  documents (`data.other_unsaved_documents`). `catia_check_interference`:
+  `data.interference_found` may be null and `data.summary.unclassified`
+  counts conflicts of an unknown type.
+- **Platform**: the derived-output submit plan has a `protection_checked`
+  field; `catia_platform_request` has stricter path-segment rules.
+- `CATIAToolError` takes `data=` directly.
+
+### Integration notes
+- Typed errors live in `catia_mcp/errors.py` only; a typed error's `data`
+  and `next_actions` now reach the client in the failure envelope.
+- Tools outside Part Design that can reshape a solid (parameter and relation
+  edits, part update, GSD thick / close surface, reopening a sketch, undo /
+  redo, scripts that are not read-only or that changed the model anyway)
+  invalidate the part's topology tokens.
+- Every tool definition states all four MCP hints and
+  `additionalProperties: false` itself.
+- `ruff check catia_mcp tests scripts` is clean. Sixteen COM modules are
+  exempt from the broad-except rules through `per-file-ignores` in
+  pyproject.toml; that list is debt to work down, not a clean bill.
+
+### Not built, or known gaps
+- Twelve older drawing tools (views, dimensions, template, print, new
+  drawing), `catia_export`, `catia_inspect_api` and `catia_run_script` still
+  return prose or JSON text; the server wraps it in an envelope whose `data`
+  may be empty.
+- Pillow is still an optional extra; without it screenshots are not resized.
+- Platform tools are not gated separately when the service listens beyond
+  loopback: whoever holds the bearer token acts with the stored platform
+  login (read-only by default).
+- Implicit per-session state (open sketch, active body, script session) is
+  shared between HTTP clients.
+- No where-used, revision list, maturity change, recent-documents tool,
+  drawing GD&T through `DrawingGDTs`, view delete, or assembly constraints on
+  3DEXPERIENCE: no documented automation route is known.
+- `catia_reorder_feature` is a cut/paste workaround behind
+  `confirm_cut_paste=true`.
+
+### Not validated live (all of 0.4.0; the main risks)
+- **Runtime**: the lazily started STA worker and message filter; attaching
+  without `CoInitialize` in `connect()`; `ActiveViewer.Update()` as the
+  redraw; one liveness probe per call; the cached write target and the
+  fail-closed guard on real content (a new unsaved part must stay writable);
+  session-health latching and recovery with a real modal dialog; queue and
+  busy timings against real operations; `catia_batch` against CATIA.
+- **Perception**: every Win32 binding in `winutil.py`; whether CATIA dialogs
+  expose child controls at all; the dismiss click; localized button labels;
+  `mode=window` capture of the OpenGL viewer; `StartCommand("Undo")`;
+  fingerprint coverage and cost on large models; camera save / restore;
+  screenshots without the former settle delay; the script time budget on
+  the STA thread; the background CHM build.
+- **Topology and Part Design**: edge search rooted at the body on
+  3DEXPERIENCE; geometric descriptors and their units on both platforms;
+  outward normals; rebind tolerances; selection restore; every new limit
+  type, fillet mode, thread, body transform and copy; the reorder recipe;
+  pad `symmetric` meaning the height on each side.
+- **Sketcher**: element names as stable ids; shared end points; constraint
+  type codes other than length; the `equal` emulation; ellipse, slot and
+  spline factory signatures; the computed corner / offset / mirror / trim.
+- **Measurement, knowledge, GSD**: measure-extremes bounding box; direction
+  and axis reads behind the angle; parameter unit strings and
+  `OptionalRelation`; relation removal and restore; the new GSD factory
+  signatures; `GSD_Set` as the default set.
+- **Assembly, documents, PLM**: absolute placement and its read-back; the
+  computed absolute positions; removal through the selection (and whether it
+  raises a dialog); `physicalid` as a search criterion; the never-saved
+  heuristic; closing with `discard_changes`; the V5 clash service and
+  constraint references; the bounding-box pre-check frame.
+- **Drawings**: `CatTextProperty` names and values; 1-based positions and
+  per-character reads; what a `Text` assignment and `SetCellString` wipe;
+  frame codes on a character range; colour encoding; anchor, angle and
+  wrapping members; `GetPSText`; view lock / scale / angle; the update
+  calls; isometric views; sheet management; working on a non-active sheet;
+  PDF export; the cost of reading formatting per character. Run
+  `scripts/probe_drawing_text.py` first.
+- **Platform**: everything. No request from this code has reached a real
+  tenant: the CAS login, re-login and CSRF refresh, TLS behind a corporate
+  proxy, the credential store, paging and caps, truncation recovery,
+  configuration filtering, derived outputs and downloads.
+- **Mock**: its model of CATIA (what a text assignment wipes, enum values,
+  caption behaviour) is an assumption, not an observation.
+
 ## [0.3.0] — Unreleased (pending live validation on 3DEXPERIENCE R428)
 
 ### Added

@@ -26,8 +26,7 @@ Units, live-checked on 3DEXPERIENCE R428 SP6 against a 100 x 60 x 40 mm
 block: volume and area come back in MKS (converted like V5); coordinates and
 DistanceMinTo come back in mm.
 
-InertiaService GetCOGPosition: the R428 SP6 smoke run (smoke_report_before_
-fixes.json) returned [0.0, 0.0, 0.02] for a part whose centre of gravity is
+InertiaService GetCOGPosition: an R428 SP6 smoke run returned [0.0, 0.0, 0.02] for a part whose centre of gravity is
 at z = 20 mm, i.e. metres. It is converted to mm by cross-checking against
 the measurable COG when both exist (the scale that agrees within 1% wins),
 else by assuming metres as observed.
@@ -36,6 +35,7 @@ else by assuming metres as observed.
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any
 
 from catia_mcp.automation import (
@@ -70,7 +70,18 @@ _KIND_MEMBERS = {
     "plane": ("GetPlane",),
     "curve": ("GetLength", "Length"),
     "between": ("DistanceMinTo",),
+    # Added for catia_measure_element / catia_measure_between. The member
+    # names follow the V5 Measurable vocabulary; UNVERIFIED on R428.
+    "circle": ("GetRadius", "Radius"),
+    "cylinder": ("GetRadius", "Radius"),
+    "sphere": ("GetRadius", "Radius"),
+    "line": ("GetDirection",),
 }
+
+# Distance (mm) at which the origin planes are placed to read a body's
+# axis-aligned extremes (Measurer.extreme_box_3dx). Inside CATIA's model
+# range (about 1e6 mm) and far outside any ordinary part.
+EXTREME_REACH_MM = 1.0e5
 
 # Axis system of an element measured in the part's own frame: origin, X, Y, Z.
 _IDENTITY_AXIS = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -196,12 +207,21 @@ class Measurer:
             return sorted(set(self._enum.values()))
         return list(range(16))
 
-    def measurable_3dx(self, target: Any, kind: str) -> Any:
+    def measurable_3dx(self, target: Any, kind: str, *, strict: bool = False) -> Any:
         """GetMeasurable(target, code) for the first code whose measurable
-        exposes the members of `kind`; the code is cached per kind."""
+        exposes the members of `kind`; the code is cached per kind.
+
+        `strict`: when the CATMeasurableType enum is readable and has no
+        entry named after `kind`, give up instead of trying every other
+        type (GetMeasurable returns whichever type is asked for, so a
+        radius read from the wrong type would be meaningless)."""
         service = self._service()
         members = _KIND_MEMBERS[kind]
         codes = self._candidate_codes(service, kind)
+        if strict and self._enum and not any(kind in k.lower() for k in self._enum):
+            raise UnsupportedCapability(
+                f"This release's CATMeasurableType has no '{kind}' measurable."
+            )
         if kind in self._codes:
             # The last working code first; others still apply to elements of
             # another geometry type (a distance from a face vs an edge).
@@ -399,6 +419,124 @@ class Measurer:
     def min_distance_mm(self, ref1: Any, ref2: Any) -> float:
         return self.min_distance(ref1, ref2)["distance_mm"]
 
+    # ── Directions and angles ──
+
+    def _vector(self, ref: Any, kind: str, method: str) -> list[float]:
+        """A 3-component vector read from a typed measurable of `ref`."""
+        if self.conn.is_3dx:
+            return self._triple(self.measurable_3dx(ref, kind, strict=True), method)
+        return call_fill_array(self.conn.app, self.v5_measurable(ref), method, 3)
+
+    def orientation(self, ref: Any) -> dict[str, Any]:
+        """What orients an element: {"kind": "plane", "normal": [...]} for a
+        planar element, {"kind": "line" | "axis", "direction": [...]} for a
+        straight edge / line or a cylinder. Unit vectors. Raises
+        UnsupportedCapability when none can be read.
+
+        GetPlane is field-proven (V5R20, R428 SP6). GetDirection and GetAxis
+        are the V5 Measurable names; on 3DEXPERIENCE they are asked of the
+        Line / Cylinder measurable and are UNVERIFIED live."""
+        errors: list[str] = []
+        try:
+            p = self.plane(ref)
+            u, v = p[3:6], p[6:9]
+            return {"kind": "plane", "normal": _unit(_cross(u, v)), "origin_mm": list(p[0:3])}
+        except Exception as e:
+            errors.append(f"plane: {e}")
+        for kind, measurable_kind, method in (
+            ("line", "line", "GetDirection"),
+            ("axis", "cylinder", "GetAxis"),
+        ):
+            try:
+                return {"kind": kind, "direction": _unit(self._vector(ref, measurable_kind, method))}
+            except Exception as e:
+                errors.append(f"{kind}: {e}")
+        raise UnsupportedCapability(
+            "No plane, line direction or cylinder axis could be read for this element ("
+            + "; ".join(errors)
+            + ")."
+        )
+
+    def angle_between(self, ref1: Any, ref2: Any) -> dict[str, Any]:
+        """Angle between two oriented elements, in degrees (0..90), computed
+        from their plane normals / directions so no unit assumption is
+        involved. plane-plane and line-line: angle between normals /
+        directions; line-plane: angle between the line and the plane."""
+        first, second = self.orientation(ref1), self.orientation(ref2)
+        a = first.get("normal") or first["direction"]
+        b = second.get("normal") or second["direction"]
+        cosine = min(1.0, abs(sum(x * y for x, y in zip(a, b))))
+        planes = [first["kind"] == "plane", second["kind"] == "plane"]
+        if planes[0] != planes[1]:
+            angle = math.degrees(math.asin(cosine))
+        else:
+            angle = math.degrees(math.acos(cosine))
+        return {
+            "angle_deg": angle,
+            "between": [first["kind"], second["kind"]],
+            "basis": "computed from the measured plane normals / directions",
+        }
+
+    def native_angle_v5(self, ref1: Any, ref2: Any) -> float:
+        """V5 Measurable.GetAngleBetween, raw. Its unit (degrees or radians)
+        is not field-verified, so callers must label it as raw."""
+        return float(self.v5_measurable(ref1).GetAngleBetween(ref2))
+
+    # ── Axis-aligned extremes (3DEXPERIENCE) ──
+
+    def extreme_box_3dx(
+        self, part: Any, body: Any, reach_mm: float = EXTREME_REACH_MM
+    ) -> dict[str, Any]:
+        """Exact axis-aligned box of a body from the measure service, in mm.
+
+        MeasurableBetween.DistanceMinTo takes the other element's axis
+        system. Each origin plane is measured twice, placed `reach_mm`
+        before and after the origin along its normal: the minimum distance
+        then gives the body's extreme along that axis, curved faces
+        included, in six calls and without creating geometry.
+
+        UNVERIFIED live: that DistanceMinTo honours a translated axis system
+        for an origin plane of the same part. Each result is therefore
+        checked against the closest point CATIA returns on the body; any
+        disagreement raises UnsupportedCapability and the caller falls back
+        to the vertex sweep."""
+        if not self.conn.is_3dx:
+            raise UnsupportedCapability("Measure-service extremes need 3DEXPERIENCE.")
+        app = self.conn.app
+        origin = part.OriginElements
+        planes = (origin.PlaneYZ, origin.PlaneZX, origin.PlaneXY)  # normal to X, Y, Z
+        between = self._measurable_any_target(part, body, "between")
+        tolerance = max(1e-3, reach_mm * 1e-7)
+        lo, hi = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+        for axis, plane in enumerate(planes):
+            plane_ref = part.CreateReferenceFromObject(plane)
+            for sign in (-1.0, 1.0):
+                frame = list(_IDENTITY_AXIS)
+                frame[axis] = sign * reach_mm
+                values = [
+                    float(v)
+                    for v in call_out_values(app, between, "DistanceMinTo", 7, plane_ref, frame)
+                ]
+                distance, on_body = values[0], values[1:4]
+                if not all(math.isfinite(v) for v in values) or not 0.0 < distance < 2 * reach_mm:
+                    raise UnsupportedCapability(
+                        f"DistanceMinTo to a plane placed at {sign * reach_mm:g} mm gave "
+                        f"{distance!r}; the body may extend past it."
+                    )
+                extreme = sign * (reach_mm - distance)
+                if abs(on_body[axis] - extreme) > tolerance:
+                    raise UnsupportedCapability(
+                        "DistanceMinTo did not honour the translated plane (closest point "
+                        f"{on_body[axis]:g} vs extreme {extreme:g} mm)."
+                    )
+                if sign < 0:
+                    lo[axis] = extreme
+                else:
+                    hi[axis] = extreme
+        if any(a > b + tolerance for a, b in zip(lo, hi)):
+            raise UnsupportedCapability("Measure-service extremes are inconsistent (min > max).")
+        return {"min": lo, "max": hi}
+
     def inertia(self, part: Any, body: Any, whole_part_fallback: bool = True) -> dict[str, Any]:
         """Mass (kg, from the CATIA material) and inertia matrix (kg.m2).
         `target` names what was measured: "body", or on 3DEXPERIENCE "part" /
@@ -485,7 +623,94 @@ def empty_body_hint(part: Any, body: Any) -> str | None:
     )
 
 
+def _cross(u: list[float], v: list[float]) -> list[float]:
+    return [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ]
+
+
+def _unit(vector: list[float]) -> list[float]:
+    values = [float(c) for c in vector]
+    norm = math.sqrt(sum(c * c for c in values))
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise UnsupportedCapability("The measured direction is null or not finite.")
+    return [c / norm for c in values]
+
+
+# Vertices measured one COM call each by the fallback sweep.
 BOX_VERTEX_CAP = 200
+# Vertices measured inside CATIA by the one-call sweep.
+BOX_VERTEX_CAP_BATCHED = 20000
+
+_VBS_BOX_HEAD = (
+    "Public Function catia_mcp_box(oSel, oSvc, nCode, nMax)\n"
+    "    Dim r(6), i, n, m, x, y, z\n"
+    "    Dim p(2)\n"
+    "    n = oSel.Count\n"
+    "    If n > nMax Then n = nMax\n"
+    "    For i = 1 To n\n"
+)
+_VBS_BOX_TAIL = (
+    "        If i = 1 Then\n"
+    "            r(0) = x: r(1) = y: r(2) = z: r(3) = x: r(4) = y: r(5) = z\n"
+    "        Else\n"
+    "            If x < r(0) Then r(0) = x\n"
+    "            If y < r(1) Then r(1) = y\n"
+    "            If z < r(2) Then r(2) = z\n"
+    "            If x > r(3) Then r(3) = x\n"
+    "            If y > r(4) Then r(4) = y\n"
+    "            If z > r(5) Then r(5) = z\n"
+    "        End If\n"
+    "    Next\n"
+    "    r(6) = n\n"
+    "    catia_mcp_box = r\n"
+    "End Function\n"
+)
+# 3DEXPERIENCE: MeasurableService.GetMeasurable(reference, type) then
+# GetPoint x, y, z (scalar out-parameters, mm).
+_VBS_BOX_3DX = (
+    _VBS_BOX_HEAD
+    + "        Set m = oSvc.GetMeasurable(oSel.Item(i).Reference, nCode)\n"
+    + "        m.GetPoint x, y, z\n"
+    + _VBS_BOX_TAIL
+)
+# V5: SPAWorkbench.GetMeasurable(reference) then GetPoint array (mm).
+_VBS_BOX_V5 = (
+    _VBS_BOX_HEAD
+    + "        Set m = oSvc.GetMeasurable(oSel.Item(i).Reference)\n"
+    + "        m.GetPoint p\n"
+    + "        x = p(0): y = p(1): z = p(2)\n"
+    + _VBS_BOX_TAIL
+)
+
+
+def _batched_vertex_box(measurer: Measurer, sel: Any, count: int, *, is_3dx: bool) -> dict[str, Any]:
+    """Min / max of the vertices currently in `sel`, computed inside CATIA
+    by one SystemService.Evaluate call instead of one COM round trip per
+    vertex. UNVERIFIED live (new script); the caller falls back to the
+    per-vertex sweep when it raises."""
+    app = measurer.conn.app
+    if is_3dx:
+        measurer.measurable_3dx(sel.Item(1).Reference, "point")
+        service, code, script = measurer._service(), measurer._codes["point"], _VBS_BOX_3DX
+    else:
+        service, code, script = measurer.spa_workbench(), 0, _VBS_BOX_V5
+    raw = evaluate(app, script, "catia_mcp_box", [sel, service, code, BOX_VERTEX_CAP_BATCHED])
+    values = [float(v) for v in raw]
+    if len(values) != 7 or not all(math.isfinite(v) for v in values):
+        raise RuntimeError(f"catia_mcp_box returned {values!r}")
+    measured = int(values[6])
+    if measured < 1:
+        raise RuntimeError("catia_mcp_box measured no vertex")
+    return {
+        "min": values[0:3],
+        "max": values[3:6],
+        "vertices": measured,
+        "truncated": count > measured,
+        "method": "vertices_batched",
+    }
 
 
 def body_vertex_box(measurer: Measurer, sel: Any, body: Any, *, is_3dx: bool) -> dict[str, Any]:
@@ -493,7 +718,12 @@ def body_vertex_box(measurer: Measurer, sel: Any, body: Any, *, is_3dx: bool) ->
 
     Exact for planar-faced solids; curved faces can extend past their
     vertices. Raises UnsupportedCapability when the shape has no vertices.
-    The caller clears nothing: `sel` is cleared here."""
+    The caller clears nothing: `sel` is cleared here.
+
+    The sweep first runs inside CATIA in one call ("vertices_batched", up
+    to BOX_VERTEX_CAP_BATCHED vertices); when that script is refused it
+    falls back to one measurable call per vertex ("vertices", capped at
+    BOX_VERTEX_CAP). `method` in the result names the route taken."""
     from catia_mcp.references import search_final_topology
 
     refs = []
@@ -503,8 +733,12 @@ def body_vertex_box(measurer: Measurer, sel: Any, body: Any, *, is_3dx: bool) ->
             raise UnsupportedCapability(
                 f"The final shape of body '{safe_get(body, 'Name', '?')}' exposes no "
                 "vertices (fully curved solid); a bounding box cannot be derived "
-                "through the automation API."
+                "from a vertex sweep."
             )
+        try:
+            return _batched_vertex_box(measurer, sel, count, is_3dx=is_3dx)
+        except Exception:
+            pass
         truncated = count > BOX_VERTEX_CAP
         for i in range(1, min(count, BOX_VERTEX_CAP) + 1):
             refs.append(sel.Item(i).Reference)
@@ -520,7 +754,40 @@ def body_vertex_box(measurer: Measurer, sel: Any, body: Any, *, is_3dx: bool) ->
         "max": [max(xs), max(ys), max(zs)],
         "vertices": len(refs),
         "truncated": truncated,
+        "method": "vertices",
     }
+
+
+BOX_METHODS = ("auto", "measure_extremes", "vertices")
+
+
+def body_box(
+    measurer: Measurer, sel: Any, part: Any, body: Any, *, is_3dx: bool, method: str = "auto"
+) -> dict[str, Any]:
+    """Axis-aligned box of a body in mm, by the most accurate route available.
+
+    "measure_extremes" (3DEXPERIENCE): Measurer.extreme_box_3dx, exact for
+    curved faces too. "vertices": the vertex sweep. "auto": the extremes,
+    then the sweep. The result carries `method`, `exact` (True for the
+    extremes; None for a sweep, which is exact only for planar-faced
+    solids) and, after a fallback, `fallback_reason`."""
+    reason: str | None = None
+    if method in ("auto", "measure_extremes"):
+        try:
+            box = measurer.extreme_box_3dx(part, body)
+            return {**box, "method": "measure_extremes", "exact": True, "vertices": 0,
+                    "truncated": False}
+        except Exception as e:
+            if method == "measure_extremes":
+                if isinstance(e, UnsupportedCapability):
+                    raise
+                raise UnsupportedCapability(f"Measure-service extremes failed: {e}") from e
+            reason = str(e)
+    box = body_vertex_box(measurer, sel, body, is_3dx=is_3dx)
+    box["exact"] = None
+    if reason and is_3dx:
+        box["fallback_reason"] = reason
+    return box
 
 
 def box_dims(box: dict[str, Any]) -> list[float]:

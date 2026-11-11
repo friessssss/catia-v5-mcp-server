@@ -52,7 +52,7 @@ def _isolated_home(tmp_path, monkeypatch):
 @needs_tomllib
 def test_versions_and_entry_points_agree():
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert meta["version"] == __version__ == "0.3.0"
+    assert meta["version"] == __version__ == "0.4.0"
     assert meta["scripts"]["catia-mcp"] == "catia_mcp.server:main"
     assert meta["gui-scripts"]["catia-mcpw"] == "catia_mcp.server:main"
     assert meta["optional-dependencies"]["images"] == ["Pillow>=10"]
@@ -307,6 +307,9 @@ def test_service_health_ignores_a_foreign_server():
 
 
 def test_proxy_relays_initialize_and_tools_list(monkeypatch):
+    # The default listing is the small core toolset (0.4.0); the proxy must
+    # also relay the full one unabridged.
+    monkeypatch.setenv("CATIA_MCP_TOOLSET", "full")
     raw = io.BytesIO()
     out = io.TextIOWrapper(raw, encoding="utf-8")
     monkeypatch.setattr(sys, "stdout", out)
@@ -447,8 +450,11 @@ def test_update_command_reruns_installer_for_the_installed_branch():
     assert "-Branch 'claude/bg'" in script and "-Repo 'friessssss/catia-v5-mcp-server'" in script
 
 
-def test_update_starts_the_installer_detached_on_windows(monkeypatch):
+def test_update_starts_the_installer_detached_on_windows(monkeypatch, tmp_path):
     started = []
+    # Resolved before os.name is faked: with "nt" on POSIX, pathlib would
+    # create a backslash-named directory in the working directory.
+    monkeypatch.setattr(service, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(service.os, "name", "nt")
     monkeypatch.setattr(service.subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
     monkeypatch.setattr(service.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, raising=False)

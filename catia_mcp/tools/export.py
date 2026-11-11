@@ -26,12 +26,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from mcp.types import ImageContent, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent
 
-from catia_mcp.automation import name_exists, safe_get
+from catia_mcp import winutil
+from catia_mcp.automation import call_fill_array, name_exists, safe_get
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.errors import CATIAToolError, InvalidArgument, UnsupportedCapability
 from catia_mcp.paths import state_dir
+from catia_mcp.results import operation_result
 
 _MANUAL_EXPORT_3DX = (
     "Use CATIA's Export command (Action bar / 3DEXPERIENCE menu > Export, STEP needs "
@@ -57,14 +59,19 @@ FORMAT_MAP = {
 _CAPTURE_FORMATS = {".jpg": 5, ".jpeg": 5, ".bmp": 4, ".tif": 2, ".tiff": 2}
 _KEEP_CAPTURES = 50
 
-# Settle time after forcing a redraw, and the longer one before the single
-# recapture of an image identical to the previous one. Field report
-# 2026-11-04: after a scripted Viewpoint2D zoom, fit=false captures came
-# back byte-identical three times while the drawing had changed. The
-# refresh recipe below (Viewer.Update, RefreshDisplay toggle, settle) is
-# UNVERIFIED live; the identical-bytes check is what reports the problem.
-_SETTLE_S = 0.3
-_RETRY_SETTLE_S = 1.0
+# Field report 2026-11-04: after a scripted Viewpoint2D zoom, fit=false
+# captures came back byte-identical three times while the drawing had
+# changed. There is no fixed settle sleep any more: the viewer is refreshed
+# (Viewer.Update, RefreshDisplay toggle; UNVERIFIED live as a cure) and the
+# capture is taken at once. Only when the bytes equal the previous capture
+# is it refreshed and recaptured, once per entry of the tuple below after
+# waiting that long, stopping at the first image that differs. One retry
+# after 1 s is the recipe the field report was written against.
+_STALE_RETRY_WAITS_S: tuple[float, ...] = (1.0,)
+# How long CaptureToFile's output may take to appear on disk before the
+# capture counts as failed (polled, not slept).
+_FILE_WAIT_S = 0.5
+_SIZE_MIN, _SIZE_MAX = 32, 4096
 
 Vec = tuple[float, float, float]
 
@@ -191,19 +198,41 @@ def _prune_captures(keep: int) -> None:
         pass
 
 
-def _encode_image(path: Path, max_size: int) -> tuple[str, str, list[int] | None]:
-    """(base64 data, mime type, [width, height] or None) for an image file.
-    Downscales to max_size with Pillow when available; otherwise returns the
-    file bytes unchanged (JPEG/PNG only)."""
+def fit_box(size: tuple[int, int], width: int | None, height: int | None) -> tuple[int, int]:
+    """Largest size with the image's aspect ratio that fits the requested
+    width and/or height (either may be omitted). May be larger than the
+    source: an explicit size is honoured by resampling."""
+    source_w, source_h = max(1, int(size[0])), max(1, int(size[1]))
+    scales = []
+    if width:
+        scales.append(width / source_w)
+    if height:
+        scales.append(height / source_h)
+    scale = min(scales) if scales else 1.0
+    return max(1, round(source_w * scale)), max(1, round(source_h * scale))
+
+
+def _encode_image(
+    path: Any, max_size: int, box: tuple[int | None, int | None] | None = None
+) -> tuple[str, str, list[int] | None]:
+    """(base64 data, mime type, [width, height] or None) for an image file
+    (or a file-like object holding a PNG). With Pillow: resampled to fit
+    `box` (width, height) when given, else downscaled to max_size. Without
+    Pillow the bytes are returned unchanged (JPEG/PNG only)."""
     image_module = _pillow()
+    is_png = not isinstance(path, Path) or path.suffix.lower() == ".png"
     if image_module is None:
-        mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-        return base64.b64encode(path.read_bytes()).decode("ascii"), mime, None
+        mime = "image/png" if is_png else "image/jpeg"
+        raw = path.read_bytes() if isinstance(path, Path) else path.getvalue()
+        return base64.b64encode(raw).decode("ascii"), mime, None
     with image_module.open(path) as img:
         img = img.convert("RGB")
-        img.thumbnail((max_size, max_size))
+        if box and (box[0] or box[1]):
+            img = img.resize(fit_box(img.size, box[0], box[1]))
+        else:
+            img.thumbnail((max_size, max_size))
         buf = io.BytesIO()
-        if path.suffix.lower() == ".png":
+        if is_png:
             img.save(buf, format="PNG", optimize=True)
             mime = "image/png"
         else:
@@ -212,8 +241,76 @@ def _encode_image(path: Path, max_size: int) -> tuple[str, str, list[int] | None
         return base64.b64encode(buf.getvalue()).decode("ascii"), mime, list(img.size)
 
 
+def image_result(envelope: dict[str, Any], images: list[Any]) -> CallToolResult:
+    """An envelope plus image blocks as one tool result: the JSON text block
+    first (the server re-stamps it), then the images."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(envelope, ensure_ascii=False)), *images],
+        structuredContent=envelope,
+        isError=envelope.get("ok") is not True,
+    )
+
+
+class ScreenshotResult(CallToolResult):
+    """catia_screenshot's result: the envelope as structuredContent, with
+    the JSON text block first and the image after it.
+
+    Before 0.4.0 the tool returned a bare list [image, text] whose text was
+    the flat capture facts. In-process callers written against that (the
+    smoke scripts, older tests) index the result, so indexing still answers
+    with that list view: result[0] is the image (when returned) and
+    result[-1] a text block holding data plus warnings. The wire content is
+    not affected."""
+
+    def _legacy(self) -> list[Any]:
+        envelope = self.structuredContent or {}
+        info = dict(envelope.get("data") or {})
+        if envelope.get("warnings"):
+            info["warnings"] = list(envelope["warnings"])
+        images = [block for block in self.content if isinstance(block, ImageContent)]
+        return [*images, TextContent(type="text", text=json.dumps(info))]
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._legacy()[index]
+
+    def __len__(self) -> int:
+        return len(self._legacy())
+
+
+def window_image(
+    max_size: int = 1600,
+    box: tuple[int | None, int | None] | None = None,
+    save_to: Path | None = None,
+) -> tuple[ImageContent, dict[str, Any]]:
+    """PNG of the whole CATIA window with its dialogs (Win32 PrintWindow /
+    BitBlt, no COM call), as an image block plus facts about it. Raises
+    UnsupportedCapability off Windows. UNVALIDATED LIVE."""
+    shot = winutil.capture_catia_window()
+    png = winutil.bgra_to_png(shot["width"], shot["height"], shot["bgra"])
+    if save_to is not None:
+        save_to.write_bytes(png)
+    data, mime, size = _encode_image(io.BytesIO(png), max_size, box)
+    info: dict[str, Any] = {
+        "captured_size": [shot["width"], shot["height"]],
+        "windows": shot["windows"],
+        "capture_methods": shot["methods"],
+        "returned_image": {"mime_type": mime, "size": size or [shot["width"], shot["height"]]},
+    }
+    if shot["skipped"]:
+        info["windows_not_captured"] = shot["skipped"]
+    return ImageContent(type="image", data=data, mimeType=mime), info
+
+
 class ExportTools:
     """Tools for exporting CATIA data to external formats."""
+
+    CORE = ("catia_screenshot", "catia_set_view")
+    # mode='window' needs no CATIA connection; mode='viewer' attaches itself.
+    NO_AUTO_CONNECT = ("catia_screenshot",)
+    # They move the camera or write an image file, never CATIA content.
+    GUARD_EXEMPT = ("catia_export", "catia_screenshot", "catia_set_view", "catia_fit_all")
+    # Looking at CATIA must stay possible while the session is latched.
+    HEALTH_EXEMPT = ("catia_screenshot", "catia_set_view", "catia_fit_all")
 
     def __init__(self, connection: CATIAConnection) -> None:
         self.conn = connection
@@ -255,30 +352,78 @@ class ExportTools:
                         },
                     },
                     "required": ["file_path"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Export the active document to a file",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             },
             {
                 "name": "catia_screenshot",
                 "description": (
-                    "Capture the active 3D view and return it to you as an image, so you "
-                    "can see the model. Optionally orients the view first ('view', same "
-                    "presets as catia_set_view) and fits all geometry ('fit', default "
-                    "true). file_path is optional (default: a fresh file in the server's "
-                    "captures folder); its extension picks the format: .jpg, .bmp, .tif, "
-                    "or .png (PNG needs Pillow on the server; without it the file is "
-                    "saved as .jpg). The image size is the CATIA viewer's size: CATIA "
-                    "cannot render at an arbitrary resolution, so the returned copy is "
-                    "only downscaled to max_size when Pillow is installed. Fails if no "
-                    "new file appears on disk. The viewer is refreshed before capture; "
-                    "with fit=false a capture byte-identical to the previous one is "
-                    "retried once after another refresh and flagged 'possibly_stale' if "
-                    "still identical. For drawings (2D viewers), 'origin' [x, y] and "
+                    "Take a picture of CATIA and return it to you as an image. "
+                    "mode='viewer' (default) captures the active 3D or drawing view: "
+                    "optionally orient it first ('view', same presets as "
+                    "catia_set_view) and fit all geometry ('fit', default true). "
+                    "restore_camera (default true) puts the user's camera back after "
+                    "the capture, so looking does not disturb their view; pass false to "
+                    "leave the view as captured. mode='window' captures the whole CATIA "
+                    "window with its dialogs and panels through Windows itself "
+                    "(PrintWindow/BitBlt, no CATIA call, Windows only: "
+                    "UNSUPPORTED_CAPABILITY elsewhere); it takes no view/fit/origin/zoom. "
+                    "width / height (32-4096 px) set the size of the returned image: "
+                    "CATIA captures at the viewer's pixel size, so the picture is "
+                    "resampled to fit inside the box, aspect ratio kept (needs Pillow; "
+                    "without it the native size is returned with a warning). Without "
+                    "them the image is only downscaled to max_size. file_path is "
+                    "optional (default: a fresh file in the server's captures folder); "
+                    "its extension picks the format: .jpg, .bmp, .tif, or .png (viewer "
+                    "PNG needs Pillow, else .jpg; window mode always writes .png). The "
+                    "file on disk keeps the captured size. Fails if no new file appears "
+                    "on disk. With fit=false a capture byte-identical to the previous "
+                    "one is retried after another refresh and flagged 'possibly_stale' "
+                    "if still identical. For drawings (2D viewers), 'origin' [x, y] and "
                     "'zoom' set the 2D viewpoint before capture (fit then defaults to "
-                    "false)."
+                    "false). The result's data reports path, bytes, returned_image "
+                    "size, camera_restored and warnings."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["viewer", "window"],
+                            "default": "viewer",
+                            "description": (
+                                "'viewer': the active view (CATIA's own capture). "
+                                "'window': the whole CATIA window including dialogs "
+                                "(Windows only)."
+                            ),
+                        },
+                        "width": {
+                            "type": "integer",
+                            "minimum": _SIZE_MIN,
+                            "maximum": _SIZE_MAX,
+                            "description": "Width in px of the returned image (aspect ratio kept).",
+                        },
+                        "height": {
+                            "type": "integer",
+                            "minimum": _SIZE_MIN,
+                            "maximum": _SIZE_MAX,
+                            "description": "Height in px of the returned image (aspect ratio kept).",
+                        },
+                        "restore_camera": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Put the camera back after a capture that changed it "
+                                "(view, fit, origin, zoom). Default true."
+                            ),
+                        },
                         "file_path": {
                             "type": "string",
                             "description": (
@@ -337,12 +482,13 @@ class ExportTools:
                             "maximum": 4096,
                         },
                     },
+                    "additionalProperties": False,
                 },
                 "annotations": {
-                    "title": "Screenshot the CATIA view",
-                    "readOnlyHint": False,
+                    "title": "Screenshot CATIA",
+                    "readOnlyHint": True,
                     "destructiveHint": False,
-                    "idempotentHint": False,
+                    "idempotentHint": True,
                     "openWorldHint": False,
                 },
             },
@@ -387,6 +533,7 @@ class ExportTools:
                             "default": True,
                         },
                     },
+                    "additionalProperties": False,
                 },
                 "annotations": {
                     "title": "Set the CATIA view orientation",
@@ -398,10 +545,21 @@ class ExportTools:
             },
             {
                 "name": "catia_fit_all",
-                "description": "Fit all geometry in the current 3D view (zoom to fit).",
+                "description": (
+                    "Fit all geometry in the current 3D view (zoom to fit). Changes the "
+                    "user's camera, never the model."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "title": "Zoom the CATIA view to fit",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
                 },
             },
         ]
@@ -514,7 +672,7 @@ class ExportTools:
             "Verify with catia_screenshot."
         )
 
-    def _refresh(self, viewer: Any, settle: float) -> list[str]:
+    def _refresh(self, viewer: Any) -> list[str]:
         """Force a redraw before capturing; returns what was done.
 
         Viewer.Update is documented on V5 Viewer; the RefreshDisplay toggle
@@ -545,9 +703,58 @@ class ExportTools:
                     done.append("RefreshDisplay could not be re-enabled")
             if toggled:
                 done.append("RefreshDisplay toggled")
-        if settle > 0:
-            time.sleep(settle)
         return done
+
+    # ── Camera save / restore ──
+
+    def _save_camera(self, viewer: Any) -> dict[str, Any] | None:
+        """The viewer's camera, or None when it cannot be read. The Get*
+        methods fill ByRef arrays, so they go through CATIA's script engine.
+        UNVALIDATED LIVE (Viewpoint3D.GetSightDirection / GetUpDirection /
+        GetOrigin, Viewpoint2D.GetOrigin are the V5-documented members)."""
+        app = self.conn.app
+        try:
+            if name_exists(viewer, "Viewpoint3D"):
+                viewpoint = viewer.Viewpoint3D
+                return {
+                    "kind": "3d",
+                    "viewpoint": viewpoint,
+                    "sight": call_fill_array(app, viewpoint, "GetSightDirection", 3),
+                    "up": call_fill_array(app, viewpoint, "GetUpDirection", 3),
+                    "origin": call_fill_array(app, viewpoint, "GetOrigin", 3),
+                    "zoom": safe_get(viewpoint, "Zoom"),
+                    "focus": safe_get(viewpoint, "FocusDistance"),
+                }
+            if name_exists(viewer, "Viewpoint2D"):
+                viewpoint = viewer.Viewpoint2D
+                return {
+                    "kind": "2d",
+                    "viewpoint": viewpoint,
+                    "origin": call_fill_array(app, viewpoint, "GetOrigin", 2),
+                    "zoom": safe_get(viewpoint, "Zoom"),
+                }
+        except Exception:  # noqa: BLE001 -- reported as "camera not restored"
+            return None
+        return None
+
+    def _restore_camera(self, viewer: Any, camera: dict[str, Any]) -> bool:
+        viewpoint = camera["viewpoint"]
+        try:
+            if camera["kind"] == "3d":
+                viewpoint.PutSightDirection(list(camera["sight"]))
+                viewpoint.PutUpDirection(list(camera["up"]))
+                viewpoint.PutOrigin(list(camera["origin"]))
+                if isinstance(camera.get("focus"), (int, float)):
+                    viewpoint.FocusDistance = camera["focus"]
+            else:
+                viewpoint.PutOrigin(list(camera["origin"]))
+            if isinstance(camera.get("zoom"), (int, float)):
+                viewpoint.Zoom = camera["zoom"]
+            if name_exists(viewer, "Update"):
+                viewer.Update()
+        except Exception:  # noqa: BLE001 -- reported in the result
+            return False
+        return True
 
     @staticmethod
     def _apply_2d(viewer: Any, origin: Any, zoom: Any) -> dict[str, Any]:
@@ -600,15 +807,20 @@ class ExportTools:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
     def _capture_checked(self, viewer: Any, path: Path, fit: bool, info: dict[str, Any]) -> None:
-        """Capture; with fit=false, recapture once after another refresh when
-        the bytes equal the previous capture of this session."""
+        """Capture; with fit=false, when the bytes equal the previous capture
+        of this session, refresh and recapture until the image differs or
+        the retries are used up."""
         self._capture(viewer, path)
         digest = self._digest(path)
         if not fit and digest == self._last_capture_digest:
-            self._refresh(viewer, _RETRY_SETTLE_S)
-            self._capture(viewer, path)
-            digest = self._digest(path)
             info["recaptured"] = True
+            for wait in _STALE_RETRY_WAITS_S:
+                self._refresh(viewer)
+                time.sleep(wait)
+                self._capture(viewer, path)
+                digest = self._digest(path)
+                if digest != self._last_capture_digest:
+                    break
             if digest == self._last_capture_digest:
                 info["possibly_stale"] = True
                 info.setdefault("warnings", []).append(
@@ -618,13 +830,117 @@ class ExportTools:
                 )
         self._last_capture_digest = digest
 
-    def _screenshot(self, arguments: dict[str, Any]) -> list[Any]:
+    @staticmethod
+    def _size_args(arguments: dict[str, Any]) -> tuple[int | None, int | None]:
+        sizes: list[int | None] = []
+        for name in ("width", "height"):
+            value = arguments.get(name)
+            if value is None:
+                sizes.append(None)
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise InvalidArgument(f"{name} must be an integer number of pixels.")
+            if not _SIZE_MIN <= value <= _SIZE_MAX:
+                raise InvalidArgument(f"{name} must be between {_SIZE_MIN} and {_SIZE_MAX}.")
+            sizes.append(value)
+        return sizes[0], sizes[1]
+
+    def _screenshot(self, arguments: dict[str, Any]) -> CallToolResult:
+        info, image = self.capture(arguments)
+        warnings = info.pop("warnings", [])
+        size = (info.get("returned_image") or {}).get("size")
+        message = f"Captured {info['mode']} to {info['path']}"
+        if size:
+            message += f" (returned {size[0]}x{size[1]} px)"
+        envelope = operation_result(
+            tool="catia_screenshot", ok=True, code="OK", message=message + ".",
+            data=info, modified=False, warnings=warnings,
+        )
+        plain = image_result(envelope, [image] if image is not None else [])
+        return ScreenshotResult(
+            content=plain.content, structuredContent=envelope, isError=False
+        )
+
+    def capture(self, arguments: dict[str, Any]) -> tuple[dict[str, Any], ImageContent | None]:
+        """Take the picture catia_screenshot describes: (facts, image block
+        or None). Shared with catia_run_python's screenshot_after."""
+        mode = arguments.get("mode") or "viewer"
+        if mode not in ("viewer", "window"):
+            raise InvalidArgument("mode must be 'viewer' or 'window'.")
+        box = self._size_args(arguments)
+        max_size = _int_arg(arguments, "max_size", 1280, 64, 4096)
+        if mode == "window":
+            return self._capture_window(arguments, box, max_size)
+        return self._capture_viewer(arguments, box, max_size)
+
+    def _capture_window(
+        self, arguments: dict[str, Any], box: tuple[int | None, int | None], max_size: int
+    ) -> tuple[dict[str, Any], ImageContent | None]:
+        given = [
+            name for name in ("view", "origin", "zoom")
+            if arguments.get(name) is not None
+        ]
+        if arguments.get("fit") is True:
+            given.append("fit")
+        if given:
+            raise InvalidArgument(
+                f"mode='window' captures what is on screen; it does not take {', '.join(given)}. "
+                "Orient with catia_set_view first, or use mode='viewer'."
+            )
+        from catia_mcp import mock
+
+        if mock.enabled() or mock.is_mock(self.conn):
+            # Before any path is computed or file written: the picture would
+            # show a real CATIA on this machine, labelled as mock output.
+            raise UnsupportedCapability(
+                "mode='window' captures real CATIA windows; the offline mock session "
+                "has none. Use mode='viewer'."
+            )
+        if winutil.get_api() is None:
+            raise UnsupportedCapability(
+                "mode='window' captures through the Win32 API (PrintWindow/BitBlt), which "
+                "exists on Windows only. Use mode='viewer'."
+            )
+        warnings: list[str] = []
+        requested = arguments.get("file_path")
+        if requested:
+            path = Path(requested)
+            if path.suffix.lower() != ".png":
+                path = path.with_suffix(".png")
+                warnings.append("mode='window' writes PNG; saved as .png")
+        else:
+            path = _captures_dir() / f"capture-{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6]}.png"
+        path = path.absolute()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image, shot = window_image(max_size, box, save_to=path)
+        if (box[0] or box[1]) and _pillow() is None:
+            warnings.append("width/height need Pillow on the server; returned at the captured size.")
+        info: dict[str, Any] = {
+            "mode": "window",
+            "path": str(path),
+            "view": None,
+            "bytes": path.stat().st_size,
+            "camera_changed": False,
+            "camera_restored": None,
+            **shot,
+        }
+        if box[0] or box[1]:
+            info["requested_size"] = [box[0], box[1]]
+        if not requested:
+            _prune_captures(keep=_KEEP_CAPTURES)
+        if warnings:
+            info["warnings"] = warnings
+        return info, (image if arguments.get("return_image", True) else None)
+
+    def _capture_viewer(
+        self, arguments: dict[str, Any], box: tuple[int | None, int | None], max_size: int
+    ) -> tuple[dict[str, Any], ImageContent | None]:
         view = arguments.get("view")
         origin_2d, zoom_2d = self._parse_2d(arguments)
         uses_2d = origin_2d is not None or zoom_2d is not None
         fit = arguments.get("fit", not uses_2d)
         return_image = arguments.get("return_image", True)
-        max_size = _int_arg(arguments, "max_size", 1280, 64, 4096)
+        restore = arguments.get("restore_camera", True)
         orientation = resolve_view(view, None, None) if view else None
 
         requested = arguments.get("file_path")
@@ -651,69 +967,103 @@ class ExportTools:
             path = path.with_suffix(".jpg")
             ext = ".jpg"
             warnings.append("Unknown image extension; saved as .jpg")
+        if (box[0] or box[1]) and not has_pil:
+            warnings.append(
+                "width/height need Pillow on the server (pip install Pillow); the image "
+                "is returned at the viewer's size."
+            )
 
         viewer = self._viewer()
-        applied_2d = self._apply_2d(viewer, origin_2d, zoom_2d) if uses_2d else None
-        if orientation is not None:
-            self._apply_view(viewer, orientation[1], orientation[2])
-        if fit:
-            viewer.Reframe()
-        # Force a redraw (and let it settle) so the image shows the current
-        # state, not the previous frame.
-        refreshed = self._refresh(viewer, _SETTLE_S)
-
+        changes_camera = bool(orientation is not None or fit or uses_2d)
+        camera = self._save_camera(viewer) if (restore and changes_camera) else None
         info: dict[str, Any] = {
+            "mode": "viewer",
             "path": str(path),
             "view": orientation[0] if orientation else None,
         }
-        if applied_2d is not None:
-            info["viewpoint_2d"] = applied_2d
-        if convert_to_png:
-            # A private intermediate name: <name>.bmp may be a user's own file
-            # next to the requested PNG and must not be overwritten or deleted.
-            capture_path = path.with_name(f"{path.stem}.{uuid4().hex[:8]}.capture.bmp")
-            try:
-                self._capture_checked(viewer, capture_path, fit, info)
-                with _pillow().open(capture_path) as img:
-                    img.save(path, format="PNG")
-            finally:
-                capture_path.unlink(missing_ok=True)
-        else:
-            self._capture_checked(viewer, path, fit, info)
+        image: ImageContent | None = None
+        try:
+            applied_2d = self._apply_2d(viewer, origin_2d, zoom_2d) if uses_2d else None
+            if orientation is not None:
+                self._apply_view(viewer, orientation[1], orientation[2])
+            if fit:
+                viewer.Reframe()
+            # Force a redraw so the image shows the current state, not the
+            # previous frame.
+            refreshed = self._refresh(viewer)
+            if applied_2d is not None:
+                info["viewpoint_2d"] = applied_2d
+            if convert_to_png:
+                # A private intermediate name: <name>.bmp may be a user's own file
+                # next to the requested PNG and must not be overwritten or deleted.
+                capture_path = path.with_name(f"{path.stem}.{uuid4().hex[:8]}.capture.bmp")
+                try:
+                    self._capture_checked(viewer, capture_path, fit, info)
+                    with _pillow().open(capture_path) as img:
+                        img.save(path, format="PNG")
+                finally:
+                    capture_path.unlink(missing_ok=True)
+            else:
+                self._capture_checked(viewer, path, fit, info)
 
-        info["bytes"] = path.stat().st_size
-        info["refresh"] = refreshed
+            info["bytes"] = path.stat().st_size
+            info["refresh"] = refreshed
+            if return_image:
+                image_path = path
+                if path.suffix.lower() in (".bmp", ".tif", ".tiff") and not has_pil:
+                    # BMP/TIFF are not image types MCP clients render; without
+                    # Pillow to convert, capture a JPEG preview next to the file.
+                    image_path = path.with_name(path.stem + ".preview.jpg")
+                    self._capture(viewer, image_path)
+                    info["preview_path"] = str(image_path)
+                data, mime, size = _encode_image(image_path, max_size, box)
+                info["returned_image"] = {"mime_type": mime, "size": size}
+                image = ImageContent(type="image", data=data, mimeType=mime)
+        finally:
+            info["camera_changed"] = changes_camera
+            if not changes_camera:
+                info["camera_restored"] = None
+            elif not restore:
+                info["camera_restored"] = False
+            elif camera is None:
+                info["camera_restored"] = False
+                warnings.append(
+                    "The camera could not be read before the capture, so it was not "
+                    "restored: the user's view now shows the captured orientation/zoom. "
+                    "Pass fit=false and no view to capture without moving the camera."
+                )
+            else:
+                info["camera_restored"] = self._restore_camera(viewer, camera)
+                if not info["camera_restored"]:
+                    warnings.append("Restoring the camera failed; the view was left as captured.")
+        if box[0] or box[1]:
+            info["requested_size"] = [box[0], box[1]]
         if warnings:
             info.setdefault("warnings", []).extend(warnings)
-        content: list[Any] = []
-        if return_image:
-            image_path = path
-            if path.suffix.lower() in (".bmp", ".tif", ".tiff") and not has_pil:
-                # BMP/TIFF are not image types MCP clients render; without
-                # Pillow to convert, capture a JPEG preview next to the file.
-                image_path = path.with_name(path.stem + ".preview.jpg")
-                self._capture(viewer, image_path)
-                info["preview_path"] = str(image_path)
-            data, mime, size = _encode_image(image_path, max_size)
-            info["returned_image"] = {"mime_type": mime, "size": size}
-            content.append(ImageContent(type="image", data=data, mimeType=mime))
         if not requested:
             _prune_captures(keep=_KEEP_CAPTURES)
-        content.append(TextContent(type="text", text=json.dumps(info)))
-        return content
+        return info, image
 
     @staticmethod
     def _capture(viewer: Any, path: Path) -> None:
-        """CaptureToFile and verify a new file landed on disk."""
+        """CaptureToFile and verify a new, non-empty file landed on disk
+        (polled briefly: the write is not guaranteed to be synchronous)."""
         before = path.stat().st_mtime_ns if path.exists() else None
         viewer.CaptureToFile(_CAPTURE_FORMATS[path.suffix.lower()], str(path))
-        if not path.exists() or path.stat().st_size == 0 or (
-            before is not None and path.stat().st_mtime_ns <= before
-        ):
-            raise CATIAToolError(
-                f"CaptureToFile returned without error but wrote no new image at {path}. "
-                "Make sure a 3D window is active and visible (not minimized), then retry."
+
+        def landed() -> bool:
+            return path.exists() and path.stat().st_size > 0 and (
+                before is None or path.stat().st_mtime_ns > before
             )
+
+        deadline = time.monotonic() + _FILE_WAIT_S
+        while not landed():
+            if time.monotonic() >= deadline:
+                raise CATIAToolError(
+                    f"CaptureToFile returned without error but wrote no new image at {path}. "
+                    "Make sure a 3D window is active and visible (not minimized), then retry."
+                )
+            time.sleep(0.05)
 
     def _fit_all(self) -> str:
         self._viewer().Reframe()

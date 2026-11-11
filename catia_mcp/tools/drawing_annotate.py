@@ -22,6 +22,12 @@ repository), and implemented as found there:
   3.5 mm; view.GDTs was empty. datum feature symbols have no automation
   object at all.
 
+Live finding on R428 (0.4.0): DrawingText.Text wipes every substring
+property and SetParameterOnSubString positions are 1-BASED, so a frame
+around part of a text (the diamond around a note number) must be applied
+after the content and with a 1-based start. Every formatting write here goes
+through catia_mcp.drawing_text, which enforces both and reads values back.
+
 Everything else is marked unverified where it is used and read back after
 being set. Alternative not implemented: DrawingGDTs.Add created one FCF in
 the 2026-11-03 session, but the site's drawings use tables, so tables are
@@ -35,6 +41,7 @@ import math
 import re
 from typing import Any
 
+from catia_mcp import drawing_text
 from catia_mcp.automation import call_out_values, iter_items, safe_get
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.drawing_model import (
@@ -53,7 +60,8 @@ from catia_mcp.errors import (
     ObjectNotFound,
     UnsupportedCapability,
 )
-from catia_mcp.tools.drawing import DraftingTools
+from catia_mcp.results import operation_result
+from catia_mcp.tools.drawing import DraftingTools, amend_error
 
 # ── enums ──
 
@@ -155,6 +163,10 @@ _VIEW_PROP = {
         "'main' / 'background' reach the sheet's Main / Background view."
     ),
 }
+_SHEET_PROP = {
+    "type": "string",
+    "description": "Sheet holding the view (default: the active sheet)",
+}
 _SHEET_XY = {
     "sheet_x": {"type": "number", "description": "X on the sheet in mm (sheet origin = lower-left corner)"},
     "sheet_y": {"type": "number", "description": "Y on the sheet in mm"},
@@ -173,7 +185,12 @@ class DrawingAnnotateTools:
     # ── definitions ──
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
-        write = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+        def write(title: str, idempotent: bool = False) -> dict[str, Any]:
+            return {
+                "title": title, "readOnlyHint": False, "destructiveHint": False,
+                "idempotentHint": idempotent, "openWorldHint": False,
+            }
+
         return [
             {
                 "name": "catia_drawing_set_dimension_frame",
@@ -185,11 +202,13 @@ class DrawingAnnotateTools:
                     "e.g. 0.001 for 3 decimals. Every dimension is read back; a frame or precision "
                     "that did not take fails with WRONG_GEOMETRY_EFFECT."
                 ),
-                "annotations": write,
+                "annotations": write("Frame drawing dimensions", idempotent=True),
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
                         "view_name": _VIEW_PROP,
+                        "sheet": _SHEET_PROP,
                         "dimension": {
                             "description": (
                                 "Dimension(s) by 1-based index or name (catia_drawing_list_dimensions); "
@@ -217,19 +236,44 @@ class DrawingAnnotateTools:
                     "Add a framed marking text (flag note) such as a diamond '5' at a sheet position. "
                     "Sheet mm are converted to the view's coordinates from its axis origin and scale "
                     "(not view.x / view.y). shape: diamond (marking flag), circle (balloon), "
-                    "rectangle, triangle (unverified), none. Returns the text name and the sheet "
+                    "rectangle, triangle (unverified), none. By default the frame surrounds the "
+                    "whole text. To frame only PART of a longer text (the diamond around the '5' "
+                    "in 'SEE NOTE 5'), pass frame_text (the exact characters) or frame_start + "
+                    "frame_length, where frame_start is 1-BASED (the first character is 1): the "
+                    "frame is then a character property (SetParameterOnSubString catBorder) "
+                    "applied after the content, and the result returns the framed characters "
+                    "read back. If the frame, the font size or the range does not take, the text "
+                    "is removed again and the call fails. Returns the text name and the sheet "
                     "position read back."
                 ),
-                "annotations": write,
+                "annotations": write("Add framed drawing text"),
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
                         "view_name": _VIEW_PROP,
+                        "sheet": _SHEET_PROP,
                         "text": {"type": "string", "minLength": 1},
                         **_SHEET_XY,
                         "shape": {"type": "string", "enum": _TEXT_FRAME_CHOICES, "default": "diamond"},
                         "font_size": {"type": "number", "exclusiveMinimum": 0, "description": "Text height in mm"},
                         "name": {"type": "string", "description": "Optional name for the text"},
+                        "frame_text": {
+                            "type": "string", "minLength": 1,
+                            "description": "Frame only these characters of 'text' instead of the whole text",
+                        },
+                        "frame_occurrence": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Which occurrence of frame_text (1-based) when it occurs more than once",
+                        },
+                        "frame_start": {
+                            "type": "integer", "minimum": 1,
+                            "description": "First framed character, 1-BASED (alternative to frame_text)",
+                        },
+                        "frame_length": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Number of framed characters (with frame_start)",
+                        },
                     },
                     "required": ["view_name", "text", "sheet_x", "sheet_y"],
                 },
@@ -243,11 +287,13 @@ class DrawingAnnotateTools:
                     "free N) with a rectangle frame. It has no leader or attachment triangle: add "
                     "those in the CATIA UI if the drawing standard needs them."
                 ),
-                "annotations": write,
+                "annotations": write("Add datum feature label"),
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
                         "view_name": _VIEW_PROP,
+                        "sheet": _SHEET_PROP,
                         "letter": {"type": "string", "pattern": "^[A-Za-z]{1,2}$"},
                         **_SHEET_XY,
                         "font_size": {
@@ -269,11 +315,13 @@ class DrawingAnnotateTools:
                     "and font from an existing FCF table. Sheet mm position the table's anchor. "
                     "The frame has no leader: attach it in the CATIA UI if required."
                 ),
-                "annotations": write,
+                "annotations": write("Add feature control frame"),
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": False,
                     "properties": {
                         "view_name": _VIEW_PROP,
+                        "sheet": _SHEET_PROP,
                         "symbol": {"type": "string", "enum": sorted(_GDT_SYMBOLS)},
                         "tolerance": {"type": "string", "minLength": 1, "description": "e.g. '1', '0.2' or 'Ø1'"},
                         "diameter": {"type": "boolean", "default": False, "description": "Prefix the tolerance with Ø"},
@@ -302,7 +350,7 @@ class DrawingAnnotateTools:
             },
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         match tool_name:
             case "catia_drawing_set_dimension_frame":
                 return self._set_dimension_frame(arguments)
@@ -322,10 +370,17 @@ class DrawingAnnotateTools:
     # ── shared ──
 
     def _view(self, args: dict[str, Any]) -> Any:
-        name = args.get("view_name") or args.get("view")
+        name = args.get("view_name")
         if not name:
             raise InvalidArgument("'view_name' is required.")
-        return self.drafting._find_view(str(name))
+        return self.drafting._find_view(str(name), args.get("sheet"))
+
+    @staticmethod
+    def _result(tool: str, message: str, data: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+        return operation_result(
+            tool=tool, ok=True, code="OK", message=message, data=data, modified=True,
+            warnings=list(dict.fromkeys(warnings)),
+        )
 
     def _sheet_views(self) -> list[Any]:
         drawing = self.drafting._find_active_drawing()
@@ -371,35 +426,61 @@ class DrawingAnnotateTools:
     def _place_text(
         self, view: Any, content: str, sheet_x: float, sheet_y: float,
         frame: int, font_size: float | None, name: str | None,
+        *, framed: tuple[int, int] | None = None, strict_font: bool = True,
     ) -> tuple[Any, list[str]]:
         """Texts.Add at the converted position, then frame, size and name.
-        Removes the text again when the frame does not take."""
+
+        Order matters on R428: content first (Texts.Add), then whole-text
+        properties, then character ranges; the content is never written
+        again afterwards (a Text assignment would wipe the formatting).
+        `framed` = (1-based start, length) frames only those characters
+        (catBorder) instead of the whole text (FrameType). The text is
+        removed again when the frame, a requested font size or the framed
+        range does not take."""
         x, y = self._to_view(view, sheet_x, sheet_y)
         warnings: list[str] = []
         text = view.Texts.Add(content, x, y)
         try:
-            text.FrameType = frame
-            actual = int(text.FrameType)
+            if framed is None:
+                error: Exception | None = None
+                try:
+                    text.FrameType = frame
+                    actual = int(text.FrameType)
+                except Exception as e:
+                    actual, error = None, e
+                if actual != frame:
+                    raise CATIAToolError(
+                        f"Text '{safe_get(text, 'Name', '?')}' was created but FrameType reads "
+                        f"{actual} after setting {frame}" + (f" ({error})" if error else "") + ".",
+                        code="WRONG_GEOMETRY_EFFECT",
+                    )
+            if font_size is not None:
+                # Whole-text form (0, 0): DrawingText.SetFontSize(0, 0, size) is
+                # field-proven on R428 SP6. Read back per character.
+                try:
+                    report = drawing_text.apply_format(
+                        text, properties={"font_size": font_size}, whole_text=True
+                    )
+                    warnings.extend(self.drafting._require_applied(report, "the text"))
+                except CATIAToolError as e:
+                    if strict_font:
+                        raise
+                    warnings.append(f"Font size {font_size} was not applied: {e}")
+            if framed is not None:
+                start, length = framed
+                report = drawing_text.apply_format(text, start, length, {"frame": frame})
+                warnings.extend(self.drafting._require_applied(
+                    report, f"characters {start}..{start + length - 1}"
+                ))
         except Exception as e:
-            actual = None
-            error: Exception | None = e
-        else:
-            error = None
-        if actual != frame:
             removed = self._remove(text)
+            fate = "It was deleted again." if removed else "Delete it in CATIA."
+            if isinstance(e, CATIAToolError):
+                raise amend_error(e, fate, not removed) from None
             raise CATIAToolError(
-                f"Text '{safe_get(text, 'Name', '?')}' was created but FrameType reads {actual} "
-                f"after setting {frame}" + (f" ({error})" if error else "") + ". "
-                + ("It was deleted again." if removed else "Delete it in CATIA."),
-                code="WRONG_GEOMETRY_EFFECT",
+                f"Styling text '{safe_get(text, 'Name', '?')}' failed: {e}. {fate}",
                 modified=not removed,
-            )
-        if font_size is not None:
-            # DrawingText.SetFontSize(0, 0, size): field-proven on R428 SP6.
-            try:
-                text.SetFontSize(0, 0, font_size)
-            except Exception as e:
-                warnings.append(f"Font size {font_size} was not applied: {e}.")
+            ) from e
         if name:
             # Renaming a DrawingText: unverified, read back.
             try:
@@ -430,7 +511,7 @@ class DrawingAnnotateTools:
                 raise InvalidArgument(f"Invalid dimension reference {item!r}: use an index or a name.")
         return keys
 
-    def _set_dimension_frame(self, args: dict[str, Any]) -> str:
+    def _set_dimension_frame(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         frame_name = str(args.get("frame") or "").strip().lower()
         code = 0 if frame_name == "reference" else dim_frame_code(frame_name)
@@ -491,18 +572,19 @@ class DrawingAnnotateTools:
         note = f"ValueFrame codes and SetFormatPrecision are {_PROVEN}."
         if frame_name == "reference":
             note += " Reference parentheses use SetPSText(1, '(', ')'), unverified: check with catia_screenshot."
-        return json.dumps(
+        return self._result(
+            "catia_drawing_set_dimension_frame",
+            f"{len(results)} dimension(s) of view '{view.Name}' framed '{frame_name}' "
+            f"(ValueFrame {code}) and read back.",
             {
                 "view": str(view.Name),
                 "frame": frame_name,
                 "value_frame": code,
                 "precision": precision,
                 "dimensions": results,
-                "warnings": warnings,
                 "note": note,
             },
-            indent=2,
-            ensure_ascii=False,
+            warnings,
         )
 
     def _apply_frame(
@@ -565,7 +647,7 @@ class DrawingAnnotateTools:
 
     # ── 2. flags ──
 
-    def _add_flag(self, args: dict[str, Any]) -> str:
+    def _add_flag(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         content = str(args.get("text") or "")
         if not content:
@@ -576,24 +658,59 @@ class DrawingAnnotateTools:
         size = _num(args, "font_size")
         if size is not None and size <= 0:
             raise InvalidArgument("'font_size' must be positive.")
+        # Which characters carry the frame: validated against the content
+        # before anything is created. Positions are 1-based.
+        framed: tuple[int, int] | None = None
+        by_text = args.get("frame_text") is not None
+        by_range = args.get("frame_start") is not None or args.get("frame_length") is not None
+        if by_text and by_range:
+            raise InvalidArgument("Pass frame_text or frame_start + frame_length, not both.")
+        if args.get("frame_occurrence") is not None and not by_text:
+            raise InvalidArgument("'frame_occurrence' goes with 'frame_text'.")
+        if by_text:
+            framed = drawing_text.find_substring(content, str(args["frame_text"]), args.get("frame_occurrence"))
+        elif by_range:
+            framed = drawing_text.validate_range(len(content), args.get("frame_start"), args.get("frame_length"))
+        if framed is not None and code == 0:
+            raise InvalidArgument("shape 'none' frames nothing: leave out the frame range.")
+        if framed == (1, len(content)):
+            framed = None  # the whole text: the field-proven FrameType route
         view = self._view(args)
-        text, warnings = self._place_text(view, content, sx, sy, code, size, args.get("name"))
+        text, warnings = self._place_text(view, content, sx, sy, code, size, args.get("name"), framed=framed)
         if not proven:
             warnings.append(f"Frame '{shape}' (FrameType {code}) is not field-proven: check with catia_screenshot.")
+        fmt = None
+        if framed is not None:
+            fmt = self.drafting._format_of(text)
+            warnings.append(
+                "The frame was applied to a character range (SetParameterOnSubString catBorder, "
+                "1-based) with the CatTextFrameType code field-proven for whole texts; unverified "
+                "for ranges on R428: check with catia_screenshot."
+            )
         self.conn.refresh_display()
-        return json.dumps(
+        name = str(safe_get(text, "Name", "<text>"))
+        return self._result(
+            "catia_drawing_add_flag",
+            f"Text '{name}' ({shape} frame"
+            + (f" around characters {framed[0]}..{framed[0] + framed[1] - 1}" if framed else "")
+            + f") added to view '{view.Name}'.",
             {
                 "view": str(view.Name),
-                "name": str(safe_get(text, "Name", "<text>")),
+                "name": name,
                 "text": str(safe_get(text, "Text", content)),
                 "shape": shape,
                 "frame_type": code,
+                "framed": (
+                    {"whole_text": True, "text": content} if framed is None else {
+                        "whole_text": False, "start": framed[0], "length": framed[1],
+                        "text": content[framed[0] - 1:framed[0] - 1 + framed[1]],
+                    }
+                ),
+                "format": fmt,
                 "requested": {"sheet_x": sx, "sheet_y": sy},
                 "position": self._position(view, text),
-                "warnings": warnings,
             },
-            indent=2,
-            ensure_ascii=False,
+            warnings,
         )
 
     # ── 3. datum feature stand-ins ──
@@ -611,7 +728,7 @@ class DrawingAnnotateTools:
                     found.append((int(m.group(1)), t))
         return found
 
-    def _add_datum(self, args: dict[str, Any]) -> str:
+    def _add_datum(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         letter = str(args.get("letter") or "").strip().upper()
         if not re.fullmatch(r"[A-Z]{1,2}", letter):
@@ -629,8 +746,10 @@ class DrawingAnnotateTools:
                 f"Datum {letter} already exists as {', '.join(str(safe_get(t, 'Name', '?')) for t in same)}: "
                 "a datum letter should appear once per drawing."
             )
+        copied = False
         if size is None and existing:
-            # DrawingText.GetFontSize(0, 0): unverified getter.
+            copied = True
+            # DrawingText.GetFontSize(0, 0): whole-text form, unverified getter.
             try:
                 size = float(existing[0][1].GetFontSize(0, 0))
             except Exception:
@@ -640,26 +759,31 @@ class DrawingAnnotateTools:
                 size = None
         number = max((n for n, _ in existing), default=0) + 1
         name = f"Datum Feature.{number}"
-        text, more = self._place_text(view, letter, sx, sy, TEXT_FRAMES["rectangle"], size, name)
+        # A size copied from an existing datum is a convenience: when it does
+        # not take, warn; a size the caller asked for must take.
+        text, more = self._place_text(
+            view, letter, sx, sy, TEXT_FRAMES["rectangle"], size, name, strict_font=not copied
+        )
         warnings.extend(more)
         self.conn.refresh_display()
-        return json.dumps(
+        actual_name = str(safe_get(text, "Name", name))
+        return self._result(
+            "catia_drawing_add_datum",
+            f"Datum feature label '{letter}' added to view '{view.Name}' as text '{actual_name}'.",
             {
                 "view": str(view.Name),
-                "name": str(safe_get(text, "Name", name)),
+                "name": actual_name,
                 "letter": letter,
                 "frame_type": TEXT_FRAMES["rectangle"],
                 "font_size": size,
                 "requested": {"sheet_x": sx, "sheet_y": sy},
                 "position": self._position(view, text),
-                "warnings": warnings,
                 "note": (
                     "Datum feature symbols have no automation object; this is the framed-text "
                     f"stand-in ({_PROVEN}). It has no leader or datum triangle."
                 ),
             },
-            indent=2,
-            ensure_ascii=False,
+            warnings,
         )
 
     # ── 4. feature control frames ──
@@ -708,7 +832,7 @@ class DrawingAnnotateTools:
                 pass
         return style
 
-    def _add_fcf(self, args: dict[str, Any]) -> str:
+    def _add_fcf(self, args: dict[str, Any]) -> dict[str, Any]:
         self.conn.ensure_connected()
         symbol = str(args.get("symbol") or "").strip().lower()
         if symbol not in _GDT_SYMBOLS:
@@ -777,21 +901,23 @@ class DrawingAnnotateTools:
             if actual is not None and actual != value:
                 mismatched.append(f"cell {c} reads {actual!r}, expected {value!r}")
             written.append({"column": c, "text": value, "read_back": actual})
-            # Cell font: GetCellObject + SetFontSize field-proven;
-            # SetFontName unverified.
+            # Cell font AFTER the cell string (SetCellString resets the cell's
+            # formatting), whole-text form (0, 0), read back per character.
+            # GetCellObject + SetFontSize field-proven; SetFontName unverified.
             try:
                 cell = table.GetCellObject(1, c)
             except Exception as e:
                 warnings.append(f"Cell {c} font not set (GetCellObject failed: {e}).")
                 continue
-            try:
-                cell.SetFontName(0, 0, font_name)
-            except Exception as e:
-                warnings.append(f"Cell {c} font '{font_name}' not set: {e}.")
-            try:
-                cell.SetFontSize(0, 0, font_size)
-            except Exception as e:
-                warnings.append(f"Cell {c} font size {font_size} not set: {e}.")
+            for key, wanted in (("font_name", font_name), ("font_size", font_size)):
+                try:
+                    report = drawing_text.apply_format(
+                        cell, properties={key: wanted}, whole_text=True,
+                        reader=lambda c=c: str(table.GetCellString(1, c) or ""),
+                    )
+                    warnings.extend(self.drafting._require_applied(report, f"cell {c}"))
+                except Exception as e:
+                    warnings.append(f"Cell {c} {key.replace('_', ' ')} {wanted!r} not set: {e}")
         if mismatched:
             removed = self._remove(table)
             raise CATIAToolError(
@@ -817,7 +943,10 @@ class DrawingAnnotateTools:
             except Exception as e:
                 warnings.append(f"all_around circle not added: {e}.")
         self.conn.refresh_display()
-        return json.dumps(
+        return self._result(
+            "catia_drawing_add_fcf",
+            f"Feature control frame '{' | '.join(cells)}' added to view '{view.Name}' as table "
+            f"'{safe_get(table, 'Name', '<table>')}'.",
             {
                 "view": str(view.Name),
                 "table": str(safe_get(table, "Name", "<table>")),
@@ -830,13 +959,11 @@ class DrawingAnnotateTools:
                 "all_around_text": extra,
                 "requested": {"sheet_x": sx, "sheet_y": sy},
                 "position": self._position(view, table),
-                "warnings": warnings,
                 "note": (
                     f"FCFs as plain DrawingTables are {_PROVEN}. Tables.Add is assumed to anchor the "
                     "table at the requested point in the same frame as texts (unverified): check the "
                     "layout with catia_screenshot."
                 ),
             },
-            indent=2,
-            ensure_ascii=False,
+            warnings,
         )

@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
+from catia_mcp import mock
 from catia_mcp.automation import get_member, iter_items, name_exists, resolves, safe_get
 from catia_mcp.com_thread import BUSY_HRESULTS, hresult
 from catia_mcp.errors import (
@@ -38,7 +41,7 @@ logger = logging.getLogger("catia_mcp")
 
 # COM imports are deferred to runtime (Windows only)
 try:
-    import pythoncom
+    import pythoncom  # noqa: F401 -- availability probe; COM is initialised in com_thread
     import win32com.client
 
     HAS_COM = True
@@ -73,6 +76,14 @@ def normalize_platform(value: str | None) -> str | None:
     return _PLATFORM_ALIASES[key]
 
 
+def _no_window_open(app: Any) -> bool:
+    """True only when CATIA positively reports that it has no window."""
+    try:
+        return int(app.Windows.Count) == 0
+    except Exception:  # noqa: BLE001 -- not confirmed: the caller fails closed
+        return False
+
+
 class CATIAConnection:
     """Manages the connection to CATIA V5 or 3DEXPERIENCE via COM Automation."""
 
@@ -87,7 +98,11 @@ class CATIAConnection:
         if launch is None:
             launch = os.environ.get("CATIA_MCP_LAUNCH", "").strip().lower() in {"1", "true", "yes", "on"}
         self.launch = launch
-        self._initialized_com = False
+        # Liveness is probed over COM at most once per tool call: inside a
+        # call_scope() a successful probe is remembered for this generation.
+        self._scope_depth = 0
+        self._alive_generation: int | None = None
+        self.liveness_probes = 0
         # Incremented on every attach and drop; cached proxies from an older
         # generation belong to a CATIA process that may no longer exist.
         self.generation = 0
@@ -99,6 +114,13 @@ class CATIAConnection:
         self.platform: str | None = None
         # Part key -> body name selected with catia_set_active_body.
         self._active_bodies: dict[str, str] = {}
+        # Name of the sketch closed last (set by the sketcher and by Part
+        # Design's auto-close): the default profile of the next feature.
+        self.last_closed_sketch: str | None = None
+        # True from catia_disconnect until the next attach: CATIA was left
+        # on purpose, it did not go away. Session health keeps a blocked or
+        # unknown latch across such a detach.
+        self.detached_by_user = False
 
     # ── Connection lifecycle ──
 
@@ -107,17 +129,48 @@ class CATIAConnection:
         """Check if we have an active CATIA connection."""
         if self.app is None:
             return False
+        if self._scope_depth and self._alive_generation == self.generation:
+            return True  # already probed during this tool call
+        return self._probe()
+
+    def _probe(self) -> bool:
+        self.liveness_probes += 1
         try:
             # Try accessing a property to verify the connection is alive
             _ = self.app.Caption
-            return True
         except Exception as error:
-            if hresult(error) in BUSY_HRESULTS:
-                # CATIA refused the probe because it is busy (the message
-                # filter already retried): it is alive, keep the proxy.
-                return True
-            self.drop()
+            if hresult(error) not in BUSY_HRESULTS:
+                self.drop()
+                return False
+            # CATIA refused the probe because it is busy (the message
+            # filter already retried): it is alive, keep the proxy.
+        if self._scope_depth:
+            self._alive_generation = self.generation
+        return True
+
+    @contextmanager
+    def call_scope(self) -> Iterator[None]:
+        """One tool call (or one batch). Inside it is_connected /
+        ensure_connected make a single COM round trip however often tools
+        and properties ask; a lost CATIA is then detected from the failing
+        call's HRESULT (lost()) or by recheck()."""
+        if self._scope_depth == 0:
+            self._alive_generation = None
+        self._scope_depth += 1
+        try:
+            yield
+        finally:
+            self._scope_depth -= 1
+            if self._scope_depth == 0:
+                self._alive_generation = None
+
+    def recheck(self) -> bool:
+        """Probe again regardless of the per-call cache (after a failure
+        whose cause may be a CATIA that went away mid-call)."""
+        if self.app is None:
             return False
+        self._alive_generation = None
+        return self._probe()
 
     def drop(self) -> None:
         """Forget the CATIA proxy (CATIA exited or the user disconnected).
@@ -126,6 +179,8 @@ class CATIAConnection:
         self.app = None
         self.platform = None
         self._active_bodies.clear()
+        self.last_closed_sketch = None
+        self._alive_generation = None
         self.generation += 1
 
     @property
@@ -141,6 +196,10 @@ class CATIAConnection:
 
         Returns a status message string.
         """
+        if mock.enabled() or mock.is_mock(self):
+            # CATIA_MCP_MOCK=1: the offline in-memory session, never CATIA.
+            self.detached_by_user = False
+            return mock.attach(self)
         if not HAS_COM:
             raise RuntimeError(
                 "pywin32 is not installed. Install it with: pip install pywin32\n"
@@ -152,14 +211,13 @@ class CATIAConnection:
             version = self._get_version()
             return f"Already connected to {self.platform_label} ({version})"
 
-        # Initialize COM for this thread
-        if not self._initialized_com:
-            pythoncom.CoInitialize()
-            self._initialized_com = True
+        # COM is initialised once per worker thread by com_thread.init_worker
+        # (the executor's initializer); nothing to initialise here.
 
         # Phase 1: Try to attach to a running CATIA instance
         try:
             self.app = win32com.client.GetActiveObject(self.CATIA_PROGID)
+            self.detached_by_user = False
             self.generation += 1
             self._active_bodies.clear()
             self.platform = self._detect_platform()
@@ -182,6 +240,7 @@ class CATIAConnection:
         # Phase 2: Launch a new CATIA instance
         try:
             self.app = win32com.client.Dispatch(self.CATIA_PROGID)
+            self.detached_by_user = False
             self.generation += 1
             self._active_bodies.clear()
             self.app.Visible = True
@@ -212,6 +271,7 @@ class CATIAConnection:
         apartment stays initialised: tool modules may still hold proxies,
         and releasing them in an uninitialised apartment is unsafe."""
         self.drop()
+        self.detached_by_user = True
         return "Disconnected from CATIA"
 
     @staticmethod
@@ -275,6 +335,30 @@ class CATIAConnection:
             )
         return editor
 
+    def editor_for_guard(self) -> Any:
+        """The active Editor for the write guard. Unlike `active_editor`,
+        a FAILED read is not reported as "nothing open": the guard would
+        then let a write through to content it never identified. Only a
+        missing member, an empty answer, or a failure while CATIA has no
+        window at all is NoActiveDocument; any other failure propagates."""
+        self.ensure_connected()
+        app = self.app
+        try:
+            editor = app.ActiveEditor
+        except AttributeError:
+            editor = None  # no such member: nothing an editor could show
+        except Exception:
+            if not _no_window_open(app):
+                raise
+            editor = None
+        if editor is None:
+            raise NoActiveDocument(
+                "No active editor in CATIA 3DEXPERIENCE. Create content with "
+                "catia_new_part / catia_new_product / catia_new_drawing or open it "
+                "with catia_open_from_database first."
+            )
+        return editor
+
     def editor_service(self, name: str, editor: Any | None = None) -> Any:
         """A 3DEXPERIENCE editor-level service (MeasurableService, ...)."""
         return (editor or self.active_editor).GetService(name)
@@ -317,11 +401,16 @@ class CATIAConnection:
         return self.active_document.Selection
 
     def refresh_display(self) -> None:
-        """Refresh the CATIA 3D view."""
+        """Redraw the active viewer after a change. Never moves the user's
+        camera: zoom-to-fit is reframe(), called only on request."""
         try:
-            self.active_window.ActiveViewer.Reframe()
+            self.active_window.ActiveViewer.Update()
         except Exception:
             pass
+
+    def reframe(self) -> None:
+        """Zoom the active viewer to fit (changes the camera)."""
+        self.active_window.ActiveViewer.Reframe()
 
     def active_object(self) -> Any:
         """The 3DEXPERIENCE active editor's ActiveObject."""

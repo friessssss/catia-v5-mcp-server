@@ -118,7 +118,7 @@ def get_member(obj: Any, name: str) -> Any:
 def safe_get(obj: Any, name: str, default: Any = None) -> Any:
     try:
         return get_member(obj, name)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- optional COM member probe
         return default
 
 
@@ -127,7 +127,7 @@ def resolves(obj: Any, name: str) -> bool:
     try:
         getattr(obj, name)
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001 -- optional COM member probe
         return False
 
 
@@ -139,7 +139,7 @@ def name_exists(obj: Any, name: str) -> bool:
         return True
     except AttributeError:
         return False
-    except Exception:
+    except Exception:  # noqa: BLE001 -- optional COM member probe
         return True
 
 
@@ -152,7 +152,7 @@ def iter_items(collection: Any):
 def com_name(obj: Any, default: str = "<unnamed>") -> str:
     try:
         return str(obj.Name)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- optional COM member probe
         return default
 
 

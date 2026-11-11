@@ -25,12 +25,11 @@ jobs:
       - name: Install package (validates build backend)
         run: pip install -e ".[dev]"
 
-      - name: Lint the background-service modules
-        # Limited to the new modules so legacy findings elsewhere do not fail
-        # the build; widen the list as files are cleaned up.
-        run: >-
-          ruff check catia_mcp/service.py catia_mcp/proxy.py catia_mcp/paths.py catia_mcp/com_thread.py catia_mcp/guard.py
-          catia_mcp/winutil.py scripts/live_smoke_test.py tests/test_packaging.py
+      - name: Lint
+        # The whole tree. The COM tool modules that still catch broadly are
+        # listed in pyproject.toml ([tool.ruff.lint.per-file-ignores]);
+        # shorten that list as files are cleaned up.
+        run: ruff check catia_mcp tests scripts
 
       - name: Run offline test suite
         run: python -m pytest tests test_server.py -q

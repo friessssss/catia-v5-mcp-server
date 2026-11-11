@@ -20,9 +20,9 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from catia_mcp.connection import CATIAConnection  # noqa: E402
-from catia_mcp.tools.export import ExportTools  # noqa: E402
-from catia_mcp.tools.gsd import GSDTools  # noqa: E402
+from catia_mcp.connection import CATIAConnection
+from catia_mcp.tools.export import ExportTools
+from catia_mcp.tools.gsd import GSDTools
 
 OUTPUT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,7 +35,7 @@ def step(label: str, fn) -> bool:
         results.append(("PASS", label, str(msg)[:120]))
         print(f"  PASS  {label}")
         return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 -- smoke script reports every failure
         results.append(("FAIL", label, f"{type(e).__name__}: {e}"))
         print(f"  FAIL  {label}: {e}")
         return False
@@ -182,6 +182,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:
+    except Exception:  # noqa: BLE001 -- smoke script reports every failure
         traceback.print_exc()
         sys.exit(2)
