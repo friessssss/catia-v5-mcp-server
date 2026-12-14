@@ -10,6 +10,8 @@ import re
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.errors import UnsupportedCapability
+from catia_mcp.measure_3dx import M2_TO_MM2, M3_TO_MM3, UNIT_NOTE, Measure3DX, read_scalar
 
 # CATIA V5's SPAWorkbench Measurable API returns every value in MKS units
 # (meters, m2, m3, kg.m2) regardless of the document's display units.
@@ -289,6 +291,8 @@ class MeasurementTools:
     def _measure_distance(self, elem1_name: str, elem2_name: str) -> str:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
+        if self.conn.is_3dx:
+            return self._measure_distance_3dx(part, elem1_name, elem2_name)
         spa = self._spa_workbench()
 
         ref1 = self._resolve_reference(part, elem1_name)
@@ -304,6 +308,8 @@ class MeasurementTools:
 
     def _get_inertia(self, density: float | None = None) -> str:
         self.conn.ensure_connected()
+        if self.conn.is_3dx:
+            return self._get_inertia_3dx(density)
         spa = self._spa_workbench()
         part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
@@ -360,6 +366,108 @@ class MeasurementTools:
         except Exception as e:
             result["inertia_matrix_kg_m2"] = f"unavailable: {e}"
 
+        return json.dumps(result, indent=2)
+
+    # ── CATIA 3DEXPERIENCE ──
+
+    def _resolve_reference_3dx(self, part: Any, name: str) -> Any:
+        """Reference to a named element of the active 3DEXPERIENCE part.
+
+        Indexed topology is refused: on R428 a topology search from the last
+        shape returns only the cells of the last feature (2 faces after a
+        hole, none after a boolean), so Face.N would not name a face of the
+        final solid.
+        """
+        if re.match(r"^(Face|Edge|Vertex)\.\d+$", name):
+            raise UnsupportedCapability(
+                f"'{name}': indexed topology is not supported on CATIA 3DEXPERIENCE yet. "
+                "Measure between named features, sketches or geometrical-set elements. "
+                "Nothing was changed.",
+                modified=False,
+            )
+        sel = self.conn.hso
+        search_error: Exception | None = None
+        try:
+            try:
+                sel.Clear()
+                sel.Search(f"Name={name},all")
+                found = int(sel.Count)
+            except Exception as error:  # noqa: BLE001 -- reported if the fallback fails too
+                search_error, found = error, 0
+            if found:
+                return part.CreateReferenceFromObject(sel.Item(1).Value)
+        finally:
+            try:
+                sel.Clear()
+            except Exception:  # noqa: BLE001 -- best-effort cleanup
+                pass
+        # Origin planes (xy, yz, zx), geometrical-set elements and sketches.
+        from catia_mcp.tools.gsd import GSDTools
+
+        try:
+            element = GSDTools(self.conn)._find_element(name)
+        except RuntimeError as error:
+            if search_error is None:
+                raise
+            raise RuntimeError(
+                f"Element '{name}' could not be resolved: the selection search failed "
+                f"({search_error}) and it is not an origin plane, geometrical-set "
+                "element or sketch."
+            ) from error
+        return part.CreateReferenceFromObject(element)
+
+    def _measure_distance_3dx(self, part: Any, elem1_name: str, elem2_name: str) -> str:
+        measure = Measure3DX(self.conn)
+        ref1 = self._resolve_reference_3dx(part, elem1_name)
+        ref2 = self._resolve_reference_3dx(part, elem2_name)
+        measured = measure.min_distance(ref1, ref2)
+        p1 = ", ".join(f"{v:g}" for v in measured["point1_mm"])
+        p2 = ", ".join(f"{v:g}" for v in measured["point2_mm"])
+        return (
+            f"Minimum distance between '{elem1_name}' and '{elem2_name}': "
+            f"{measured['distance_mm']:.4f} mm; closest points ({p1}) and ({p2}) mm. "
+            f"{UNIT_NOTE}"
+        )
+
+    def _get_inertia_3dx(self, density: float | None) -> str:
+        part = self.conn.get_active_part()
+        body = self.conn.get_active_part_body()
+        measure = Measure3DX(self.conn)
+        measurable, target = measure.body_volume_measurable(part, body)
+
+        result: dict[str, Any] = {}
+        volume_m3: float | None = None
+        try:
+            volume_m3 = read_scalar(measure.app, measurable, ("GetVolume", "Volume"))
+            result["volume_mm3"] = round(volume_m3 * M3_TO_MM3, 4)
+            result["volume_cm3"] = round(volume_m3 * 1e6, 4)
+        except Exception:  # noqa: BLE001 -- key omitted, as on V5
+            pass
+        try:
+            area_m2 = read_scalar(measure.app, measurable, ("GetArea", "Area"))
+            result["area_mm2"] = round(area_m2 * M2_TO_MM2, 4)
+            result["area_cm2"] = round(area_m2 * 1e4, 4)
+        except Exception:  # noqa: BLE001 -- key omitted, as on V5
+            pass
+        try:
+            cog = measure.center_of_gravity_mm(measurable)
+            result["center_of_gravity_mm"] = {
+                "x": round(cog[0], 4),
+                "y": round(cog[1], 4),
+                "z": round(cog[2], 4),
+            }
+        except Exception as e:  # noqa: BLE001 -- reported, as on V5
+            result["center_of_gravity_mm"] = f"unavailable: {e}"
+        if density and volume_m3 is not None:
+            mass_kg = density * volume_m3
+            result["mass_kg"] = round(mass_kg, 6)
+            result["mass_g"] = round(mass_kg * 1000, 3)
+            result["density_kg_m3"] = density
+        result["inertia_matrix_kg_m2"] = (
+            "unavailable: the inertia matrix is not supported on CATIA 3DEXPERIENCE yet"
+        )
+        result["measured_on"] = f"MeasurableService, {target}"
+        result["units_note"] = UNIT_NOTE
         return json.dumps(result, indent=2)
 
     def _get_bounding_box(self) -> str:

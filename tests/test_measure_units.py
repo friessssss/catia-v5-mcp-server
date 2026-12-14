@@ -9,7 +9,9 @@ from catia_mcp.tools.measurement import MeasurementTools
 def test_minimum_distance_is_reported_without_scaling(monkeypatch):
     measurable = SimpleNamespace(GetMinimumDistance=lambda ref: 35.0)
     spa = SimpleNamespace(GetMeasurable=lambda ref: measurable)
-    conn = SimpleNamespace(ensure_connected=lambda: None, get_active_part=lambda: object())
+    conn = SimpleNamespace(
+        ensure_connected=lambda: None, get_active_part=lambda: object(), is_3dx=False
+    )
     tools = MeasurementTools(conn)
     monkeypatch.setattr(tools, "_spa_workbench", lambda: spa)
     monkeypatch.setattr(tools, "_resolve_reference", lambda part, name: name)

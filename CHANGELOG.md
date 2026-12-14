@@ -5,6 +5,20 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
+- **Creating and measuring a part on CATIA 3DEXPERIENCE** (experimental,
+  #22 section 5, second slice of #11): `catia_new_part` creates a 3D Shape
+  through `PLMNewService.PLMCreate`, called inside CATIA because the new
+  editor comes back as an out-parameter; `name` becomes its title when
+  CATIA returns the new editor (otherwise the title is left alone and the
+  result says so; setting it has not run live yet). The 3D Shape is not
+  saved, and no other PLM type is tried (a refused 3D Part
+  shows a blocking licence dialog). `catia_get_inertia` reports volume,
+  area, centre of gravity and mass through the editor's `MeasurableService`,
+  and `catia_measure_distance` measures between named elements with
+  `DistanceMinTo` (mm, with the closest points); indexed topology is refused
+  there. Units follow what was observed on R428 SP6. The V5 paths, the
+  schemas and the tool count are unchanged. Ported from the 0.4.1 fork code
+  that ran live on R428 SP6; this code itself has not run live yet.
 - **CATIA 3DEXPERIENCE platform detection and connection layer**
   (experimental, issue #22 section 5, first slice of #11): the server tells
   CATIA V5 from 3DEXPERIENCE by the Application members only 3DEXPERIENCE

@@ -102,13 +102,17 @@ READ_ONLY_TOOLS = frozenset(
 )
 
 
-# Tools of otherwise V5-only modules that work on 3DEXPERIENCE: they only use
-# the active Part, which the connection routes through the active editor.
+# Tools of otherwise V5-only modules that work on 3DEXPERIENCE: they use the
+# active Part, which the connection routes through the active editor, or
+# have their own 3DEXPERIENCE branch.
 READY_ON_3DX = frozenset(
     {
         "catia_get_parameters",
         "catia_set_parameter",
         "catia_update_part",
+        "catia_new_part",
+        "catia_get_inertia",
+        "catia_measure_distance",
     }
 )
 
@@ -226,8 +230,8 @@ class CATIAMCPServer:
                 return failure(
                     "UNSUPPORTED_CAPABILITY",
                     f"{name} is not supported on CATIA 3DEXPERIENCE yet by this server. "
-                    "Sketcher, Part Design, GSD and Knowledgeware tools work on the "
-                    "3D Part or 3D Shape open in the active editor; see "
+                    "Sketcher, Part Design, GSD and Knowledgeware tools, catia_new_part, "
+                    "catia_get_inertia and catia_measure_distance work there; see "
                     "docs/3dexperience.md. Nothing was changed.",
                     "validate",
                     False,

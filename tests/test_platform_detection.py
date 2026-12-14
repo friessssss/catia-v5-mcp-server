@@ -499,10 +499,10 @@ def test_diagnose_on_v5_keeps_the_v5_probes():
 @pytest.mark.parametrize(
     "tool, arguments",
     [
-        ("catia_new_part", {}),
+        ("catia_new_product", {}),
         ("catia_list_documents", {}),
         ("catia_get_active_document_info", {}),
-        ("catia_get_inertia", {}),
+        ("catia_get_bounding_box", {}),
         ("catia_list_components", {}),
         ("catia_new_drawing", {}),
     ],

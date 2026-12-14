@@ -6,9 +6,83 @@ Create, open, save, close, and list documents (Part, Product, Drawing).
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from typing import Any
 
+from catia_mcp.automation import safe_get
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.errors import CATIAToolError, UnsupportedCapability
+from catia_mcp.evaluate import call_out_object
+
+# The only PLM type this server creates on 3DEXPERIENCE. A 3D Shape was
+# created this way live on R428 SP6; a 3D Part was refused there for lack of
+# a licence, with a modal dialog that blocks the session until dismissed.
+_3DX_PART_TYPE = "3DShape"
+
+_3DX_SHAPE_NOTE = (
+    " It is not saved to the database: save it from the CATIA UI (this server "
+    "cannot save on 3DEXPERIENCE yet). A standalone 3D Shape cannot be inserted "
+    "into a Physical Product or put on a drawing."
+)
+
+
+def _editor_count(app: Any) -> tuple[str, int] | None:
+    """Number of open editors (or windows), with the collection it came from."""
+    for collection in ("Editors", "Windows"):
+        try:
+            return collection, int(getattr(app, collection).Count)
+        except Exception:  # noqa: BLE001 -- best-effort count
+            continue
+    return None
+
+
+def _count_grew(before: tuple[str, int] | None, after: tuple[str, int] | None) -> bool:
+    """True only when both counts come from the same collection and rose."""
+    return (
+        before is not None
+        and after is not None
+        and before[0] == after[0]
+        and after[1] > before[1]
+    )
+
+
+# Error texts CATIA gives when PLMCreate is refused (observed on R428 SP6).
+_REFUSAL_MARKERS = ("not authorized", "plmcreate failed")
+
+
+def _is_refusal(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(marker in text for marker in _REFUSAL_MARKERS)
+
+
+def _refusal_summary(error: Exception) -> str:
+    """The Description line of a CATIA script error, else the error text."""
+    text = str(error).replace("\\n", "\n")
+    for line in text.splitlines():
+        if "Description:" in line:
+            return line.split("Description:", 1)[1].strip().rstrip(")").strip()
+    return text if len(text) <= 300 else text[:297] + "..."
+
+
+@contextmanager
+def _file_alerts_off(app: Any):
+    """Silence CATIA's file alert dialogs for the duration of a call."""
+    previous = safe_get(app, "DisplayFileAlerts")
+    changed = False
+    if previous is not None:
+        try:
+            app.DisplayFileAlerts = False
+            changed = True
+        except Exception:  # noqa: BLE001 -- optional setting
+            changed = False
+    try:
+        yield
+    finally:
+        if changed:
+            try:
+                app.DisplayFileAlerts = previous
+            except Exception:  # noqa: BLE001 -- best-effort restore
+                pass
 
 
 class DocumentTools:
@@ -42,7 +116,9 @@ class DocumentTools:
                 "name": "catia_new_part",
                 "description": (
                     "Create a new empty Part document in CATIA V5. "
-                    "A Part is used for single-body 3D modeling (sketches + features)."
+                    "A Part is used for single-body 3D modeling (sketches + features). "
+                    "On CATIA 3DEXPERIENCE it creates a 3D Shape in the session, "
+                    "not saved to the database; this can take tens of seconds."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -157,6 +233,8 @@ class DocumentTools:
 
     def _new_part(self, name: str | None = None) -> str:
         self.conn.ensure_connected()
+        if self.conn.is_3dx:
+            return self._new_part_3dx(name)
         docs = self.conn.documents
         doc = docs.Add("Part")
         rename_note = ""
@@ -168,6 +246,105 @@ class DocumentTools:
         part_name = doc.Part.Name
         self.conn.refresh_display()
         return f"Created new Part document: '{part_name}'{rename_note}"
+
+    def _new_part_3dx(self, name: str | None) -> str:
+        """Create a 3D Shape through PLMNewService.PLMCreate.
+
+        PLMCreate returns the new editor through an out-parameter, so the
+        call runs inside CATIA (evaluate.call_out_object). Only that returned
+        editor is trusted to hold the new shape; the title is applied to it
+        and to nothing else. When the out-parameter is lost, a higher editor
+        count shows that something was created, but not which editor holds
+        it, so the title is not applied.
+        """
+        app = self.conn.app
+        try:
+            service = self.conn.session_service("PLMNewService")
+        except Exception as error:
+            raise UnsupportedCapability(
+                f"PLMNewService is not available ({error}). Nothing was created.",
+                modified=False,
+            ) from error
+
+        before = _editor_count(app)
+        editor = None
+        failure: Exception | None = None
+        with _file_alerts_off(app):
+            try:
+                editor = call_out_object(app, service, "PLMCreate", _3DX_PART_TYPE)
+            except Exception as error:  # noqa: BLE001 -- classified below
+                failure = error
+        after = _editor_count(app)
+        grew = _count_grew(before, after)
+
+        if editor is not None:
+            part = safe_get(editor, "ActiveObject")
+            if part is None or self.conn.classify(part) != "part":
+                raise UnsupportedCapability(
+                    f"PLMCreate('{_3DX_PART_TYPE}') opened an editor that shows no Part. "
+                    "The new object is open and unsaved in the session.",
+                    modified=True,
+                )
+            return self._finish_new_shape(part, name, identified=True)
+
+        if not grew:
+            if failure is not None and _is_refusal(failure) and before is not None and after == before:
+                raise UnsupportedCapability(
+                    "CATIA 3DEXPERIENCE refused to create a 3D Shape (PLMCreate: "
+                    f"{_refusal_summary(failure)}). Check that you are logged in, a "
+                    "collaborative space is selected and your role may create content. "
+                    "Nothing was created.",
+                    modified=False,
+                ) from failure
+            detail = f"PLMCreate: {_refusal_summary(failure)}" if failure else (
+                "PLMCreate returned no editor"
+            )
+            raise UnsupportedCapability(
+                f"Could not confirm that a 3D Shape was created ({detail}). Check the "
+                "open editors in CATIA before retrying.",
+                modified=None,
+            ) from failure
+
+        # The editor count went up but the out-parameter was lost: a new
+        # object exists. The active editor most likely shows it, but that
+        # cannot be proven, so its title is left alone.
+        try:
+            part = self.conn.get_active_part()
+        except CATIAToolError as error:
+            raise UnsupportedCapability(
+                f"PLMCreate('{_3DX_PART_TYPE}') opened a new editor, but no Part could be "
+                f"read from the active one ({error}). The new object is open and unsaved "
+                "in the session.",
+                modified=True,
+            ) from error
+        return self._finish_new_shape(part, name, identified=False)
+
+    def _finish_new_shape(self, part: Any, name: str | None, *, identified: bool) -> str:
+        rep_reference = safe_get(part, "Parent")
+        note = ""
+        if name:
+            if not identified:
+                note = (
+                    f" Title '{name}' was not applied: CATIA did not return the new "
+                    "editor, so the new 3D Shape could not be told apart from one that "
+                    "was already open."
+                )
+            else:
+                try:
+                    rep_reference.SetAttributeValue("V_Name", name)
+                except Exception as error:  # noqa: BLE001 -- reported in the note
+                    note = f" Title '{name}' could not be applied ({error})."
+        try:
+            title = rep_reference.GetAttributeValue("V_Name")
+        except Exception:  # noqa: BLE001 -- fall back to the Part name
+            title = None
+        title = str(title or safe_get(part, "Name", "<unnamed>"))
+        if name and not note and title != name:
+            note = f" Requested title '{name}' was not applied by CATIA; it is '{title}'."
+        if not identified:
+            note += " The active editor was taken to show the new 3D Shape."
+        self.conn.refresh_display()
+        return f"Created new 3D Shape '{title}' in the 3DEXPERIENCE session.{_3DX_SHAPE_NOTE}{note}"
 
     def _new_product(self, name: str | None = None) -> str:
         self.conn.ensure_connected()

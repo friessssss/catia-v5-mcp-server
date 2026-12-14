@@ -263,8 +263,10 @@ The server detects whether it is attached to CATIA V5 or CATIA
 from the window caption. Force it with `--platform v5|3dx` (or
 `CATIA_MCP_PLATFORM`). On 3DEXPERIENCE, the Sketcher, Part Design, GSD and
 Knowledgeware tools work on the 3D Part or 3D Shape open in the active
-editor; document, measurement, assembly, kinematics, drafting and export
-tools are refused there with `UNSUPPORTED_CAPABILITY` for now. See
+editor, `catia_new_part` creates a 3D Shape (not saved), and
+`catia_get_inertia` and `catia_measure_distance` measure it. Other document,
+measurement, assembly, kinematics, drafting and export tools are refused
+there with `UNSUPPORTED_CAPABILITY` for now. See
 [docs/3dexperience.md](docs/3dexperience.md).
 
 ### 4. Start CATIA V5
